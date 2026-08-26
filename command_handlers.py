@@ -5747,6 +5747,9 @@ class CommandHandlersMixin:
         event: AstrMessageEvent,
         group_id: str,
     ) -> tuple[str, str]:
+        policy = normalize_relationship_stage_policy(
+            runtime_persona_setting(self, "relationship_stage_policy", [])
+        )
         try:
             sender_id = str(event.get_sender_id() or "").strip()
         except Exception:
@@ -5762,25 +5765,26 @@ class CommandHandlersMixin:
             )
         except Exception:
             user_id = ""
-        context_getter = getattr(self, "_req041_scoped_context_for_user", None)
         read_getter = getattr(self, "_req041_relationship_read_view", None)
-        if not sender_id or not callable(context_getter) or not callable(read_getter):
+        if not sender_id or not callable(read_getter):
             return "", ""
         try:
             async with self._data_lock:
-                users = self.data.get("users") if isinstance(getattr(self, "data", None), dict) else None
-                user = users.get(user_id) if user_id and isinstance(users, dict) else None
+                data = getattr(self, "data", None)
+                users = data.get("users") if isinstance(data, dict) else None
+                if not user_id or not isinstance(users, dict):
+                    return "", ""
+                if user_id not in users:
+                    initial = relationship_stage_for_score(0, policy)["phase"]["key"]
+                    label = next(
+                        (_single_line(item.get("label"), 20) for item in policy if item.get("key") == initial),
+                        "",
+                    )
+                    return (sender_id, label) if label else ("", "")
+                user = users.get(user_id)
                 if not isinstance(user, dict):
                     return "", ""
                 user = dict(user)
-                context = context_getter(
-                    user,
-                    kind="group_member",
-                    group_id=group_id,
-                    purpose="relationship_read",
-                )
-            if context is None:
-                return "", ""
             view = await asyncio.to_thread(
                 read_getter,
                 event,
@@ -5797,14 +5801,13 @@ class CommandHandlersMixin:
             return "", ""
         if not isinstance(view, dict):
             return "", ""
-        policy = normalize_relationship_stage_policy(
-            runtime_persona_setting(self, "relationship_stage_policy", [])
-        )
-        generation = str(
-            getattr(event, "req041_read_generation", "")
-            or view.get("req041_read_generation")
-            or "legacy"
-        )
+        generation = str(view.get("req041_read_generation") or "legacy")
+        read_code = str(view.get("req041_read_code") or "")
+        if bool(view.get("req041_read_rolled_back")) or (generation, read_code) not in {
+            ("new", "new_generation"),
+            ("legacy", "legacy_generation"),
+        }:
+            return "", ""
         if generation == "new":
             stage_key = str(view.get("req041_relationship_stage_key") or "").strip()
         else:
@@ -5946,10 +5949,13 @@ class CommandHandlersMixin:
             try:
                 signals = signal_getter(event) if callable(signal_getter) else {}
             except Exception:
-                signals = {"at_all": True}
-            has_foreign_at = bool(signals.get("at_all")) or any(
-                isinstance(target, dict) and not bool(target.get("is_bot"))
-                for target in signals.get("at_targets", ())
+                signals = {"at_all": True, "unresolved_at": True}
+            self_id = str(signals.get("self_id") or self._event_self_id(event) or "").strip()
+            targets = [target for target in signals.get("at_targets", ()) if isinstance(target, dict)]
+            has_foreign_at = (
+                bool(signals.get("at_all"))
+                or bool(signals.get("unresolved_at"))
+                or any(str(target.get("user_id") or "").strip() != self_id for target in targets)
             )
             if action != "好感度" or value or has_foreign_at:
                 response = "只能查询自己的关系称谓。"

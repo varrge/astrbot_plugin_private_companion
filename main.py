@@ -6838,18 +6838,32 @@ class PrivateCompanionPlugin(
         if isinstance(existing, dict):
             return existing
         router = getattr(self, "req041_relationship_read_router", None)
-        if router is None or not isinstance(user, dict):
+        if not isinstance(user, dict):
             return user
+        if router is None:
+            return {
+                **user,
+                "req041_read_generation": "legacy",
+                "req041_read_code": "legacy_generation",
+                "req041_read_rolled_back": False,
+            }
         event_ref = self._event_message_id(event)
         if not event_ref:
             event_ref = f"{getattr(event, 'unified_msg_origin', '')}:{uuid.uuid4().hex}"
         result = router.begin(user, event_ref=event_ref, kind=kind, group_id=group_id)
-        view = result.get("user") if isinstance(result.get("user"), dict) else user
+        view = dict(result.get("user")) if isinstance(result.get("user"), dict) else dict(user)
+        view.update({
+            "req041_read_generation": str(result.get("generation") or "legacy"),
+            "req041_read_code": str(result.get("code") or ""),
+            "req041_read_rolled_back": bool(result.get("rolled_back")),
+        })
         try:
             setattr(event, "req041_relationship_read_view", view)
             setattr(event, "req041_read_chain_id", str(result.get("chain_id") or ""))
             setattr(event, "req041_read_generation", str(result.get("generation") or "legacy"))
             setattr(event, "req041_read_identity_id", str(result.get("identity_id") or ""))
+            setattr(event, "req041_read_code", str(result.get("code") or ""))
+            setattr(event, "req041_read_rolled_back", bool(result.get("rolled_back")))
         except Exception:
             pass
         return view
@@ -7462,6 +7476,8 @@ class PrivateCompanionPlugin(
         policy = _single_line(status.get("policy_version"), 64)
         if not epoch or not policy:
             raise RuntimeError("fresh_runtime_contract_invalid")
+        if status.get("state") == "paused":
+            status = await asyncio.to_thread(coordinator.resume)
         await asyncio.to_thread(outbox.begin_epoch, epoch, policy_version=policy)
         relationship_store = RelationshipAccountStore(
             Path(self.data_dir) / "req041_relationship.db",
@@ -7492,6 +7508,11 @@ class PrivateCompanionPlugin(
         self.req041_migration_replay = replay_worker
         await asyncio.to_thread(outbox.set_epoch_state, epoch, "active", checkpoint="fresh_runtime_active")
         replay_result = await asyncio.to_thread(replay_worker.run_batch)
+        while replay_result.get("status") == "ok" and (
+            int(replay_result.get("count") or 0) > 0
+            or int(replay_result.get("recovered") or 0) > 0
+        ):
+            replay_result = await asyncio.to_thread(replay_worker.run_batch)
         self.req041_relationship_read_router = MigrationRelationshipReadRouter(
             coordinator=coordinator,
             relationship_store=relationship_store,

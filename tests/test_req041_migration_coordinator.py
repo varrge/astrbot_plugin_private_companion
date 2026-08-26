@@ -104,6 +104,21 @@ class MigrationCoordinatorTests(unittest.TestCase):
                 memory_version="1.7.2",
             )
 
+    def test_fresh_runtime_can_resume_without_a_source_backup(self) -> None:
+        self.source.unlink()
+        self.coordinator.initialize_fresh_runtime(
+            policy_version="req041-v1",
+            target_schema_version="req041-v1",
+            companion_version="6.1.2",
+            memory_version="1.7.2",
+        )
+        self.coordinator.pause("relationship_legacy_event_invalid")
+
+        resumed = self.coordinator.resume()
+
+        self.assertEqual("replaying", resumed["state"])
+        self.assertEqual("", resumed["error_code"])
+
     def test_resume_rejects_tampered_backup_and_changed_source_set(self) -> None:
         status = self._start()
         manifest = self.data_dir / status["backup_manifest"]

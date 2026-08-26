@@ -312,6 +312,37 @@ class RelationshipAccountStoreTests(unittest.TestCase):
                 **{**kwargs, "event_id": "legacy-event-2", "score_before": 10, "score_after": 11, "applied_delta": 1},
             )
 
+    def test_legacy_fast_path_reason_is_replayed_as_canonical_reason(self) -> None:
+        self._create(score=10)
+
+        aliases = (
+            ("fast_inbound", "inbound"),
+            ("fast_proactive_reply", "proactive_reply"),
+            ("fast_interaction_warmth", "interaction_warmth"),
+        )
+        for index, (reason, expected) in enumerate(aliases, start=1):
+            before = 8 + 2 * index
+            self.store.replay_legacy_event(
+                _context(),
+                event_id=f"legacy-{reason}",
+                reason_code=reason,
+                requested_delta=2,
+                applied_delta=2,
+                score_before=before,
+                score_after=before + 2,
+                relationship_role="friend",
+                relationship_mode="normal",
+                positive_stage_cap_key="close",
+                daily_totals={"day": "2026-08-10", "positive": 2 * index, "negative": 0},
+                last_effective_at=1_700_000_000 + index,
+            )
+
+            account = self.store.account(_context())
+            self.assertEqual(expected, account["relationship_ledger"][-1]["reason_code"])
+
+        account = self.store.account(_context())
+        self.assertEqual(16, account["relationship_score"])
+
     def test_legacy_snapshot_replay_preserves_owner_mode_runtime_and_revision(self) -> None:
         self._create(score=12)
         kwargs = {

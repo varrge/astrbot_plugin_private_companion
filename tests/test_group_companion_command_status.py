@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from astrbot.api.message_components import At, Plain
 
 from astrbot_plugin_private_companion.command_handlers import CommandHandlersMixin
+from astrbot_plugin_private_companion.event_dispatch import EventDispatchMixin
 
 
 class _FakeEvent:
@@ -68,6 +69,7 @@ class _GroupRelationshipHarness(_GroupCommandHarness):
         context_error: Exception | None = None,
         read_error: Exception | None = None,
         read_generation: str = "new",
+        read_code: str = "",
         stage_key: str = "familiar",
         relationship_score: int = -1000,
         relationship_mode: str = "normal",
@@ -93,6 +95,7 @@ class _GroupRelationshipHarness(_GroupCommandHarness):
         self.context_error = context_error
         self.read_error = read_error
         self.read_generation = read_generation
+        self.read_code = read_code
         self.stage_key = stage_key
         self.read_calls: list[dict[str, object]] = []
         self.read_while_locked = False
@@ -119,7 +122,7 @@ class _GroupRelationshipHarness(_GroupCommandHarness):
             for component in event.message_obj.message
             if isinstance(component, At)
         ]
-        return {"at_targets": targets, "at_all": event.at_all}
+        return {"at_targets": targets, "at_all": event.at_all, "unresolved_at": False}
 
     def _req041_scoped_context_for_user(self, user, **kwargs):
         if self.context_error is not None:
@@ -131,17 +134,45 @@ class _GroupRelationshipHarness(_GroupCommandHarness):
     def _req041_relationship_read_view(self, event, user, **kwargs):
         self.read_while_locked = self._data_lock.locked()
         self.read_calls.append({"user": dict(user), **kwargs})
+        if self.context_error is not None:
+            raise self.context_error
         if self.read_error is not None:
             raise self.read_error
-        event.req041_read_generation = self.read_generation
+        if not self.identity_available:
+            return {
+                **user,
+                "req041_read_generation": "legacy",
+                "req041_read_code": "identity_pending",
+                "req041_read_rolled_back": False,
+            }
+        read_code = self.read_code or (
+            "new_generation" if self.read_generation == "new" else "legacy_generation"
+        )
         if self.read_generation == "new":
             return {
                 **user,
                 "relationship_score": 0,
                 "req041_relationship_stage_key": self.stage_key,
                 "req041_read_generation": "new",
+                "req041_read_code": read_code,
+                "req041_read_rolled_back": False,
             }
-        return {**user, "req041_read_generation": "legacy"}
+        return {
+            **user,
+            "req041_read_generation": self.read_generation,
+            "req041_read_code": read_code,
+            "req041_read_rolled_back": False,
+        }
+
+
+class _SceneSignalHarness(EventDispatchMixin):
+    @staticmethod
+    def _event_self_id(_event: _FakeEvent) -> str:
+        return "bot-1"
+
+    @staticmethod
+    def persona_setting(key: str, default: str = "") -> str:
+        return "陪伴Bot" if key == "bot_name" else default
 
 
 class GroupCompanionCommandStatusTests(unittest.IsolatedAsyncioTestCase):
@@ -211,6 +242,68 @@ class GroupCompanionRelationshipTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("「初识」", text)
         self.assertEqual(before, harness.data["users"]["10001"])
 
+    async def test_missing_user_profile_uses_initial_stage_without_creating_one(self) -> None:
+        harness = _GroupRelationshipHarness()
+        harness.data["users"].clear()
+
+        responses = await self._responses(harness)
+
+        self.assertIn("「初识」", responses[0][1].text)
+        self.assertEqual({}, harness.data["users"])
+
+    async def test_unavailable_or_malformed_user_storage_does_not_guess_initial_stage(self) -> None:
+        missing_id = _GroupRelationshipHarness()
+        missing_id._private_user_id_for_event = lambda *_args: ""
+        malformed_store = _GroupRelationshipHarness()
+        malformed_store.data["users"] = None
+        malformed_user = _GroupRelationshipHarness()
+        malformed_user.data["users"]["10001"] = None
+
+        responses = [
+            await self._responses(missing_id),
+            await self._responses(malformed_store),
+            await self._responses(malformed_user),
+        ]
+
+        self.assertEqual(
+            [["暂时无法查询关系称谓。"]] * 3,
+            responses,
+        )
+
+    async def test_legacy_read_does_not_require_optional_scoped_memory_bridge(self) -> None:
+        harness = _GroupRelationshipHarness(
+            read_generation="legacy",
+            relationship_score=3,
+        )
+        harness._req041_scoped_context_for_user = lambda *_args, **_kwargs: None
+
+        responses = await self._responses(harness)
+
+        self.assertIn("「初识」", responses[0][1].text)
+        self.assertEqual(1, len(harness.read_calls))
+
+    async def test_failed_router_fallback_does_not_publish_legacy_stage(self) -> None:
+        responses = await self._responses(
+            _GroupRelationshipHarness(
+                read_generation="legacy",
+                read_code="relationship_store_unavailable",
+                relationship_score=321,
+            )
+        )
+
+        self.assertEqual(["暂时无法查询关系称谓。"], responses)
+
+    async def test_mismatched_or_unknown_router_outcome_does_not_publish_stage(self) -> None:
+        outcomes = (
+            _GroupRelationshipHarness(read_generation="new", read_code="legacy_generation"),
+            _GroupRelationshipHarness(read_generation="legacy", read_code="new_generation"),
+            _GroupRelationshipHarness(read_generation="unknown", read_code="legacy_generation"),
+        )
+
+        responses = [await self._responses(harness) for harness in outcomes]
+
+        self.assertEqual([["暂时无法查询关系称谓。"]] * 3, responses)
+
     async def test_identity_context_or_read_failure_does_not_fake_a_stage(self) -> None:
         missing_identity = await self._responses(
             _GroupRelationshipHarness(identity_available=False)
@@ -257,6 +350,43 @@ class GroupCompanionRelationshipTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["只能查询自己的关系称谓。"], at_all_responses)
         self.assertEqual(["At", "Plain"], [type(item).__name__ for item in at_bot_responses[0]])
         self.assertEqual(1, len(harness.read_calls))
+
+    async def test_rejects_foreign_target_even_if_scene_parser_calls_it_bot(self) -> None:
+        harness = _GroupRelationshipHarness()
+        harness._event_scene_signals = lambda _event: {
+            "self_id": "bot-1",
+            "at_targets": [{"user_id": "other-user", "is_bot": True}],
+            "at_all": False,
+        }
+
+        responses = await self._responses(harness)
+
+        self.assertEqual(["只能查询自己的关系称谓。"], responses)
+        self.assertEqual([], harness.read_calls)
+
+    async def test_rejects_name_only_bot_mention_without_concrete_target_id(self) -> None:
+        harness = _GroupRelationshipHarness()
+        harness._event_scene_signals = lambda _event: {
+            "self_id": "bot-1",
+            "at_targets": [],
+            "at_all": False,
+            "unresolved_at": True,
+        }
+
+        responses = await self._responses(harness)
+
+        self.assertEqual(["只能查询自己的关系称谓。"], responses)
+        self.assertEqual([], harness.read_calls)
+
+    def test_scene_parser_marks_name_only_bot_mention_as_unresolved(self) -> None:
+        name_only_at = type("At", (), {"name": "陪伴Bot"})()
+        event = _FakeEvent(components=[name_only_at])
+
+        signals = _SceneSignalHarness()._event_scene_signals(event)
+
+        self.assertTrue(signals["unresolved_at"])
+        self.assertEqual("bot-1", signals["at_targets"][0]["user_id"])
+        self.assertTrue(signals["at_targets"][0]["is_bot"])
 
     async def test_owner_exclusive_mode_is_not_disclosed_in_group(self) -> None:
         responses = await self._responses(

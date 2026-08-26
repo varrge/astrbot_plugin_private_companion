@@ -108,6 +108,27 @@ class MigrationReplayTests(unittest.TestCase):
         self.assertEqual("reconciling", identity["state"])
         self.assertEqual(2, identity["stable_cycles"])
 
+    def test_fast_path_legacy_event_replays_with_canonical_reason(self) -> None:
+        self.producer.emit_relationship(
+            registry=self.registry, user=self._user(), requested_delta=2,
+            reason_code="fast_inbound", source_revision=1,
+            result={
+                "changed": True, "delta": 2,
+                "entry": {
+                    "event_key": "f" * 24,
+                    "reason_code": "fast_inbound",
+                    "score_before": 10,
+                    "score_after": 12,
+                },
+            },
+        )
+
+        result = self.worker.run_batch()
+
+        account = self.relationships.account(self.context)
+        self.assertEqual(("ok", 1), (result["status"], result["count"]))
+        self.assertEqual("inbound", account["relationship_ledger"][-1]["reason_code"])
+
     def test_pre_upgrade_private_event_hash_remains_replayable(self) -> None:
         proof = {
             "event_key": "z" * 24,

@@ -818,7 +818,8 @@ class MigrationCoordinator:
         return self.status()
 
     def resume(self) -> dict[str, Any]:
-        if not self.verify_backup():
+        status = self.status()
+        if status.get("source_schema_version") != "req041-fresh-v1" and not self.verify_backup():
             raise MigrationStateConflict("migration_backup_unverified")
         with self._transaction() as connection:
             connection.execute(

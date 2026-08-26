@@ -4900,6 +4900,7 @@ Bot 近期回复：
         self_id = self._event_self_id(event)
         at_targets: list[dict[str, str]] = []
         at_all = False
+        unresolved_at = False
         reply_to_id = ""
 
         def _component_attr(comp: Any, names: tuple[str, ...]) -> str:
@@ -4942,16 +4943,26 @@ Bot 近期回复：
                 if qq.lower() == "all":
                     at_all = True
                     continue
-                if qq or _is_bot_at(qq, name):
-                    target_id = qq or self_id or "bot"
-                    at_targets.append({"user_id": target_id, "name": name or target_id, "is_bot": _is_bot_at(target_id, name)})
+                if not qq:
+                    unresolved_at = True
+                    if _is_bot_at(qq, name):
+                        target_id = self_id or "bot"
+                        at_targets.append({"user_id": target_id, "name": name, "is_bot": True})
+                    continue
+                at_targets.append({"user_id": qq, "name": name or qq, "is_bot": _is_bot_at(qq, name)})
             elif class_name == "atall":
                 at_all = True
             elif class_name == "reply":
                 value = _component_attr(comp, ("sender_id", "sender", "user_id", "target_id", "reply_to", "sender_uin"))
                 if value:
                     reply_to_id = str(value).strip()
-        return {"self_id": self_id, "at_targets": at_targets, "at_all": at_all, "reply_to_id": reply_to_id}
+        return {
+            "self_id": self_id,
+            "at_targets": at_targets,
+            "at_all": at_all,
+            "unresolved_at": unresolved_at,
+            "reply_to_id": reply_to_id,
+        }
 
     def _event_at_user_ids(self, event: AstrMessageEvent) -> set[str]:
         ids: set[str] = set()

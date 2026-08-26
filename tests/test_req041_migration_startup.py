@@ -13,6 +13,8 @@ import tempfile
 import types
 import unittest
 from typing import Any
+import uuid
+from unittest.mock import patch
 
 from migration_coordinator import MigrationCoordinator
 from migration_backfill import MigrationBackfill, legacy_pending_reference
@@ -51,6 +53,7 @@ def _load_methods(*names: str) -> dict[str, Any]:
         "hashlib": hashlib,
         "json": json,
         "math": math,
+        "uuid": uuid,
         "MigrationBackfill": MigrationBackfill,
         "legacy_pending_reference": legacy_pending_reference,
         "MigrationDualWriteProducer": MigrationDualWriteProducer,
@@ -91,6 +94,7 @@ METHODS = _load_methods(
     "_req041_scoped_group_read_view",
     "_req041_replay_finished",
     "_req041_run_replay_batch",
+    "_req041_relationship_read_view",
     "_req041_mark_memory_scope_bound",
     "_req041_initialize_fresh_scoped_runtime",
     "_req041_initialize_automatic_migration",
@@ -112,6 +116,7 @@ class Harness:
     _req041_scoped_group_read_view = METHODS["_req041_scoped_group_read_view"]
     _req041_replay_finished = METHODS["_req041_replay_finished"]
     _req041_run_replay_batch = METHODS["_req041_run_replay_batch"]
+    _req041_relationship_read_view = METHODS["_req041_relationship_read_view"]
     _req041_mark_memory_scope_bound = METHODS["_req041_mark_memory_scope_bound"]
     _req041_initialize_fresh_scoped_runtime = METHODS["_req041_initialize_fresh_scoped_runtime"]
     _req041_initialize_automatic_migration = METHODS["_req041_initialize_automatic_migration"]
@@ -223,6 +228,51 @@ class MigrationStartupTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(getattr(host, "req041_scoped_projection_sync", None))
         self.assertFalse((host.data.get("_req041_memory_scope_state") or {}).get("ever_bound", False))
         self.assertFalse((self.data_dir / "req041_backups").exists())
+
+    async def test_paused_fresh_runtime_retries_replay_on_restart(self) -> None:
+        host = self._host(source=False, bind=False)
+        await host._req041_initialize_automatic_migration()
+        host.req041_migration_coordinator.pause("relationship_legacy_event_invalid")
+
+        await host._req041_initialize_automatic_migration()
+
+        self.assertEqual("replaying", host.req041_migration_coordinator.status()["state"])
+
+    async def test_fresh_runtime_startup_drains_every_replay_batch(self) -> None:
+        host = self._host(source=False)
+        results = [
+            {"status": "ok", "count": 100, "recovered": 0},
+            {"status": "ok", "count": 1, "recovered": 0},
+            {"status": "ok", "count": 0, "recovered": 0},
+        ]
+
+        with patch.object(MigrationReplayWorker, "run_batch", side_effect=results) as run_batch:
+            await host._req041_initialize_automatic_migration()
+
+        self.assertEqual(3, run_batch.call_count)
+        self.assertEqual(0, host.req041_migration_status["s5"]["count"])
+
+    def test_relationship_read_metadata_survives_events_without_dynamic_attributes(self) -> None:
+        class FrozenEvent:
+            __slots__ = ()
+
+        host = self._host(source=False)
+        host._event_message_id = lambda _event: "message-1"
+        host.req041_relationship_read_router = types.SimpleNamespace(
+            begin=lambda *_args, **_kwargs: {
+                "generation": "legacy",
+                "code": "relationship_store_unavailable",
+                "rolled_back": True,
+                "user": {"relationship_score": 321},
+            }
+        )
+
+        view = host._req041_relationship_read_view(
+            FrozenEvent(), {"relationship_score": 321}, kind="group_member", group_id="group-1"
+        )
+
+        self.assertEqual("relationship_store_unavailable", view["req041_read_code"])
+        self.assertTrue(view["req041_read_rolled_back"])
 
     async def test_new_install_first_exact_identity_reaches_new_read_through_outbox(self) -> None:
         host = self._host(source=False)

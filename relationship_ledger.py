@@ -32,7 +32,7 @@ OWNER_EXCLUSIVE_MODE = "owner_exclusive"
 NORMAL_RELATIONSHIP_MODE = "normal"
 DEFAULT_POSITIVE_DAILY_CAP = 12
 DEFAULT_EVENT_WINDOW_SECONDS = 30 * 60
-_EVENT_REASON_ALIASES = {
+RELATIONSHIP_EVENT_REASON_ALIASES = {
     "fast_inbound": "inbound",
     "fast_proactive_reply": "proactive_reply",
     "fast_interaction_warmth": "interaction_warmth",
@@ -265,7 +265,7 @@ def apply_relationship_event(
     window_seconds = max(60, int(event_window_seconds or DEFAULT_EVENT_WINDOW_SECONDS))
     dedupe_key = _event_key(reason, ts, event_id, window_seconds)
     explicit_event_id = str(event_id or "").strip()
-    canonical_reason = _EVENT_REASON_ALIASES.get(reason, reason)
+    canonical_reason = RELATIONSHIP_EVENT_REASON_ALIASES.get(reason, reason)
     violation_recovery = canonical_reason == "relationship_violation_recovery"
     duplicate = any(
         isinstance(item, dict) and item.get("event_key") == dedupe_key
@@ -275,7 +275,7 @@ def apply_relationship_event(
         for item in reversed(ledger[-200:]):
             if not isinstance(item, dict):
                 continue
-            item_reason = _EVENT_REASON_ALIASES.get(_reason(item.get("reason_code")), _reason(item.get("reason_code")))
+            item_reason = RELATIONSHIP_EVENT_REASON_ALIASES.get(_reason(item.get("reason_code")), _reason(item.get("reason_code")))
             item_ts = _finite_number(item.get("created_at"))
             if item_reason == canonical_reason and item_ts is not None and abs(ts - item_ts) < window_seconds:
                 duplicate = True
@@ -623,7 +623,7 @@ def _decay_for_inactive_day(day: int, *, rates: tuple[int, int, int] = (2, 5, 8)
 
 def _event_key(reason: str, ts: float, event_id: Any, window_seconds: int) -> str:
     explicit = str(event_id or "").strip()
-    canonical_reason = _EVENT_REASON_ALIASES.get(reason, reason)
+    canonical_reason = RELATIONSHIP_EVENT_REASON_ALIASES.get(reason, reason)
     source = (
         f"{explicit[:160]}:{canonical_reason}"
         if explicit
@@ -696,6 +696,7 @@ __all__ = [
     "OWNER_EXCLUSIVE_MODE",
     "NORMAL_RELATIONSHIP_MODE",
     "RELATIONSHIP_SCORE_SCHEMA_VERSION",
+    "RELATIONSHIP_EVENT_REASON_ALIASES",
     "apply_natural_relationship_decay",
     "apply_relationship_event",
     "clamp_relationship_positive_stage_cap",

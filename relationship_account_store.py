@@ -26,6 +26,7 @@ try:
         apply_relationship_event,
         normalize_relationship_mode,
         normalize_relationship_positive_stage_cap_key,
+        RELATIONSHIP_EVENT_REASON_ALIASES,
     )
     from .relationship_policy import relationship_stage_for_score
     from .relationship_event_policy import validate_group_interaction_proof
@@ -35,6 +36,7 @@ except ImportError:  # pragma: no cover - direct-module test compatibility
         apply_relationship_event,
         normalize_relationship_mode,
         normalize_relationship_positive_stage_cap_key,
+        RELATIONSHIP_EVENT_REASON_ALIASES,
     )
     from relationship_policy import relationship_stage_for_score
     from relationship_event_policy import validate_group_interaction_proof
@@ -636,7 +638,8 @@ class RelationshipAccountStore:
         """Replay one proven legacy result with strict before/after preconditions."""
         context = self._authorize(context, "relationship_write")
         event = _token(event_id)
-        reason = _token(reason_code, limit=80).lower()
+        raw_reason = _token(reason_code, limit=80).lower()
+        reason = RELATIONSHIP_EVENT_REASON_ALIASES.get(raw_reason, raw_reason)
         requested, applied = _integer(requested_delta), _integer(applied_delta)
         before, after = _integer(score_before), _integer(score_after)
         role = _token(relationship_role, limit=20).lower()
