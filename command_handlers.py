@@ -14,6 +14,7 @@ from typing import Any
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
+from astrbot.api.message_components import At, Plain
 
 from .constants import DEFAULT_NATURAL_LANGUAGE_PHOTO_EXTRA_PROMPT
 from .helpers import _flat_get, _missing_optional_model_dependency, _now_ts, _path_text, _photo_group_request_matches, _safe_float, _safe_int, _set_into_config, _single_line, _today_key
@@ -29,6 +30,7 @@ from .photo_reference_catalog import (
 )
 from .photo_prompt_context import PhotoPromptSection
 from .persona_config import runtime_persona_setting
+from .relationship_policy import normalize_relationship_stage_policy, relationship_stage_for_score
 
 
 _PHOTO_REFERENCE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
@@ -5740,6 +5742,87 @@ class CommandHandlersMixin:
         event.stop_event()
         return True
 
+    async def _group_relationship_stage_label(
+        self,
+        event: AstrMessageEvent,
+        group_id: str,
+    ) -> tuple[str, str]:
+        try:
+            sender_id = str(event.get_sender_id() or "").strip()
+        except Exception:
+            sender_id = ""
+        resolver = getattr(self, "_private_user_id_for_event", None)
+        try:
+            user_id = (
+                resolver(event, sender_id)
+                if sender_id and callable(resolver)
+                else self._canonical_private_user_id(sender_id)
+                if sender_id
+                else ""
+            )
+        except Exception:
+            user_id = ""
+        context_getter = getattr(self, "_req041_scoped_context_for_user", None)
+        read_getter = getattr(self, "_req041_relationship_read_view", None)
+        if not sender_id or not callable(context_getter) or not callable(read_getter):
+            return "", ""
+        try:
+            async with self._data_lock:
+                users = self.data.get("users") if isinstance(getattr(self, "data", None), dict) else None
+                user = users.get(user_id) if user_id and isinstance(users, dict) else None
+                if not isinstance(user, dict):
+                    return "", ""
+                user = dict(user)
+                context = context_getter(
+                    user,
+                    kind="group_member",
+                    group_id=group_id,
+                    purpose="relationship_read",
+                )
+            if context is None:
+                return "", ""
+            view = await asyncio.to_thread(
+                read_getter,
+                event,
+                user,
+                kind="group_member",
+                group_id=group_id,
+            )
+        except Exception as exc:
+            logger.warning(
+                "[PrivateCompanion] 群关系称谓查询失败: group=%s error=%s",
+                _single_line(group_id, 80),
+                _single_line(exc, 160),
+            )
+            return "", ""
+        if not isinstance(view, dict):
+            return "", ""
+        policy = normalize_relationship_stage_policy(
+            runtime_persona_setting(self, "relationship_stage_policy", [])
+        )
+        generation = str(
+            getattr(event, "req041_read_generation", "")
+            or view.get("req041_read_generation")
+            or "legacy"
+        )
+        if generation == "new":
+            stage_key = str(view.get("req041_relationship_stage_key") or "").strip()
+        else:
+            stage_key = str(
+                relationship_stage_for_score(
+                    user.get("relationship_score", 0),
+                    policy,
+                    previous_stage_key=user.get("relationship_phase_key", ""),
+                )["phase"]["key"]
+            )
+        label = next(
+            (_single_line(item.get("label"), 20) for item in policy if item.get("key") == stage_key),
+            "",
+        )
+        if not label:
+            return "", ""
+        return sender_id, label
+
     async def _group_companion_command_impl(self, event: AstrMessageEvent):
         group_id = self._extract_group_id_from_event(event)
         if not group_id:
@@ -5858,6 +5941,37 @@ class CommandHandlersMixin:
         if action in {"开启", "启用", "打开", "关闭", "停用", "关掉", "撤回消息", "防撤回", "转述撤回", "撤回转述"} and not self._can_manage_group_companion(event):
             yield event.plain_result(self._management_denied_text())
             return
+        if action == "好感度" or action.startswith("好感度"):
+            signal_getter = getattr(self, "_event_scene_signals", None)
+            try:
+                signals = signal_getter(event) if callable(signal_getter) else {}
+            except Exception:
+                signals = {"at_all": True}
+            has_foreign_at = bool(signals.get("at_all")) or any(
+                isinstance(target, dict) and not bool(target.get("is_bot"))
+                for target in signals.get("at_targets", ())
+            )
+            if action != "好感度" or value or has_foreign_at:
+                response = "只能查询自己的关系称谓。"
+            elif not bool(runtime_persona_setting(self, "enable_custom_relationship_stage_policy", True)):
+                response = "好感度功能当前未开启。"
+            else:
+                async with self._data_lock:
+                    group_enabled = bool(self._get_group(group_id).get("enabled", True))
+                if not group_enabled:
+                    response = "本群群聊陪伴当前关闭，暂时无法查询关系称谓。"
+                else:
+                    sender_id, label = await self._group_relationship_stage_label(event, group_id)
+                    if label:
+                        yield event.chain_result(
+                            [At(qq=sender_id), Plain(f"，你和我的当前关系是「{label}」")]
+                        )
+                        event.stop_event()
+                        return
+                    response = "暂时无法查询关系称谓。"
+            yield event.plain_result(response)
+            event.stop_event()
+            return
         async with self._data_lock:
             group = self._get_group(group_id)
             if action in {"开启", "启用", "打开"}:
@@ -5938,6 +6052,7 @@ class CommandHandlersMixin:
                     "陪伴群 状态\n"
                     "陪伴群 黑话\n"
                     "陪伴群 群友\n"
+                    "陪伴群 好感度\n"
                     "陪伴群 话题\n"
                     "陪伴群 片段\n"
                     "陪伴群 插话反馈\n"

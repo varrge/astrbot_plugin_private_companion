@@ -1,17 +1,42 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+import asyncio
 import unittest
+from types import SimpleNamespace
+
+from astrbot.api.message_components import At, Plain
 
 from astrbot_plugin_private_companion.command_handlers import CommandHandlersMixin
 
 
 class _FakeEvent:
-    message_str = "/陪伴群 状态"
+    def __init__(
+        self,
+        message: str = "/陪伴群 状态",
+        sender_id: str = "10001",
+        components: list[object] | None = None,
+        at_all: bool = False,
+    ) -> None:
+        self.message_str = message
+        self.sender_id = sender_id
+        self.message_obj = SimpleNamespace(message=components or [])
+        self.at_all = at_all
+        self.stopped = False
 
     @staticmethod
     def plain_result(text: str) -> str:
         return text
+
+    @staticmethod
+    def chain_result(chain: list[object]) -> list[object]:
+        return chain
+
+    def get_sender_id(self) -> str:
+        return self.sender_id
+
+    def stop_event(self) -> None:
+        self.stopped = True
 
 
 class _GroupCommandHarness(CommandHandlersMixin):
@@ -33,6 +58,92 @@ class _GroupCommandHarness(CommandHandlersMixin):
         return []
 
 
+class _GroupRelationshipHarness(_GroupCommandHarness):
+    def __init__(
+        self,
+        *,
+        group_enabled: bool = True,
+        relationship_enabled: bool = True,
+        identity_available: bool = True,
+        context_error: Exception | None = None,
+        read_error: Exception | None = None,
+        read_generation: str = "new",
+        stage_key: str = "familiar",
+        relationship_score: int = -1000,
+        relationship_mode: str = "normal",
+    ) -> None:
+        super().__init__(global_enabled=True, allowed=True)
+        self._data_lock = asyncio.Lock()
+        self.enable_custom_relationship_stage_policy = relationship_enabled
+        self.enable_group_relationship_affinity = False
+        self.relationship_stage_policy = [{"key": "familiar", "label": "老熟人"}]
+        self.data = {
+            "users": {
+                "10001": {
+                    "user_id": "10001",
+                    "identity_subject_id": "10001",
+                    "unified_person_id": "person-10001",
+                    "relationship_score": relationship_score,
+                    "relationship_mode": relationship_mode,
+                }
+            }
+        }
+        self.group = {"group_id": "300000001", "enabled": group_enabled}
+        self.identity_available = identity_available
+        self.context_error = context_error
+        self.read_error = read_error
+        self.read_generation = read_generation
+        self.stage_key = stage_key
+        self.read_calls: list[dict[str, object]] = []
+        self.read_while_locked = False
+
+    def _get_group(self, _group_id: str) -> dict[str, object]:
+        return self.group
+
+    @staticmethod
+    def _private_user_id_for_event(_event: _FakeEvent, sender_id: str) -> str:
+        return sender_id
+
+    @staticmethod
+    def _canonical_private_user_id(sender_id: str) -> str:
+        return sender_id
+
+    @staticmethod
+    def _event_self_id(_event: _FakeEvent) -> str:
+        return "bot-1"
+
+    @staticmethod
+    def _event_scene_signals(event: _FakeEvent) -> dict[str, object]:
+        targets = [
+            {"user_id": str(component.qq), "is_bot": str(component.qq) == "bot-1"}
+            for component in event.message_obj.message
+            if isinstance(component, At)
+        ]
+        return {"at_targets": targets, "at_all": event.at_all}
+
+    def _req041_scoped_context_for_user(self, user, **kwargs):
+        if self.context_error is not None:
+            raise self.context_error
+        if not self.identity_available:
+            return None
+        return {"identity_id": user["unified_person_id"], **kwargs}
+
+    def _req041_relationship_read_view(self, event, user, **kwargs):
+        self.read_while_locked = self._data_lock.locked()
+        self.read_calls.append({"user": dict(user), **kwargs})
+        if self.read_error is not None:
+            raise self.read_error
+        event.req041_read_generation = self.read_generation
+        if self.read_generation == "new":
+            return {
+                **user,
+                "relationship_score": 0,
+                "req041_relationship_stage_key": self.stage_key,
+                "req041_read_generation": "new",
+            }
+        return {**user, "req041_read_generation": "legacy"}
+
+
 class GroupCompanionCommandStatusTests(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     async def _responses(harness: _GroupCommandHarness) -> list[str]:
@@ -49,6 +160,116 @@ class GroupCompanionCommandStatusTests(unittest.IsolatedAsyncioTestCase):
         responses = await self._responses(_GroupCommandHarness(global_enabled=True, allowed=False))
 
         self.assertEqual(["这个群还没有加入群聊陪伴白名单，暂时不启用。"], responses)
+
+
+class GroupCompanionRelationshipTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    async def _responses(
+        harness: _GroupRelationshipHarness,
+        message: str = "/陪伴群 好感度",
+    ) -> list[object]:
+        event = _FakeEvent(message)
+        return [item async for item in harness._group_companion_command_impl(event)]
+
+    async def test_returns_only_custom_stage_label_and_mentions_sender(self) -> None:
+        harness = _GroupRelationshipHarness()
+
+        responses = await self._responses(harness)
+
+        self.assertEqual(1, len(responses))
+        chain = responses[0]
+        self.assertEqual(["At", "Plain"], [type(item).__name__ for item in chain])
+        self.assertIsInstance(chain[0], At)
+        self.assertEqual("10001", str(chain[0].qq))
+        self.assertIsInstance(chain[1], Plain)
+        self.assertEqual("，你和我的当前关系是「老熟人」", chain[1].text)
+        self.assertNotIn("-1000", chain[1].text)
+        self.assertNotIn("分数", chain[1].text)
+        self.assertEqual("group_member", harness.read_calls[0]["kind"])
+        self.assertFalse(harness.read_while_locked)
+
+    async def test_rejects_every_query_argument_without_reading_another_user(self) -> None:
+        harness = _GroupRelationshipHarness()
+
+        text_argument = await self._responses(harness, "/陪伴群 好感度 其他人")
+        event = _FakeEvent("/陪伴群 好感度", components=[At(qq="other-user")])
+        component_argument = [
+            item async for item in harness._group_companion_command_impl(event)
+        ]
+
+        self.assertEqual(["只能查询自己的关系称谓。"], text_argument)
+        self.assertEqual(["只能查询自己的关系称谓。"], component_argument)
+        self.assertEqual([], harness.read_calls)
+
+    async def test_missing_account_uses_initial_stage_without_creating_one(self) -> None:
+        harness = _GroupRelationshipHarness(read_generation="legacy", relationship_score=0)
+        before = dict(harness.data["users"]["10001"])
+
+        responses = await self._responses(harness)
+
+        text = responses[0][1].text
+        self.assertIn("「初识」", text)
+        self.assertEqual(before, harness.data["users"]["10001"])
+
+    async def test_identity_context_or_read_failure_does_not_fake_a_stage(self) -> None:
+        missing_identity = await self._responses(
+            _GroupRelationshipHarness(identity_available=False)
+        )
+        context_failure = await self._responses(
+            _GroupRelationshipHarness(context_error=RuntimeError("registry_unavailable"))
+        )
+        read_failure = await self._responses(
+            _GroupRelationshipHarness(read_error=RuntimeError("database_unavailable"))
+        )
+
+        self.assertEqual(["暂时无法查询关系称谓。"], missing_identity)
+        self.assertEqual(["暂时无法查询关系称谓。"], context_failure)
+        self.assertEqual(["暂时无法查询关系称谓。"], read_failure)
+
+    async def test_respects_group_and_relationship_master_switches(self) -> None:
+        group_off = await self._responses(_GroupRelationshipHarness(group_enabled=False))
+        relationship_off = await self._responses(
+            _GroupRelationshipHarness(relationship_enabled=False)
+        )
+
+        self.assertEqual(["本群群聊陪伴当前关闭，暂时无法查询关系称谓。"], group_off)
+        self.assertEqual(["好感度功能当前未开启。"], relationship_off)
+
+    async def test_legacy_generation_uses_legacy_score_stage(self) -> None:
+        responses = await self._responses(
+            _GroupRelationshipHarness(read_generation="legacy", relationship_score=321)
+        )
+
+        self.assertEqual("，你和我的当前关系是「老熟人」", responses[0][1].text)
+
+    async def test_rejects_at_all_but_allows_bot_mention(self) -> None:
+        harness = _GroupRelationshipHarness()
+        at_all = _FakeEvent("/陪伴群 好感度", at_all=True)
+        at_bot = _FakeEvent("/陪伴群 好感度", components=[At(qq="bot-1")])
+
+        at_all_responses = [
+            item async for item in harness._group_companion_command_impl(at_all)
+        ]
+        at_bot_responses = [
+            item async for item in harness._group_companion_command_impl(at_bot)
+        ]
+
+        self.assertEqual(["只能查询自己的关系称谓。"], at_all_responses)
+        self.assertEqual(["At", "Plain"], [type(item).__name__ for item in at_bot_responses[0]])
+        self.assertEqual(1, len(harness.read_calls))
+
+    async def test_owner_exclusive_mode_is_not_disclosed_in_group(self) -> None:
+        responses = await self._responses(
+            _GroupRelationshipHarness(
+                stage_key="deeply_bonded",
+                relationship_mode="owner_exclusive",
+            )
+        )
+
+        text = responses[0][1].text
+        self.assertIn("「深度联结」", text)
+        self.assertNotIn("专属", text)
+        self.assertNotIn("主人", text)
 
 
 if __name__ == "__main__":
