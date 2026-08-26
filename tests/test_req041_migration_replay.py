@@ -129,6 +129,127 @@ class MigrationReplayTests(unittest.TestCase):
         self.assertEqual(("ok", 1), (result["status"], result["count"]))
         self.assertEqual("inbound", account["relationship_ledger"][-1]["reason_code"])
 
+    def test_first_relationship_event_bootstraps_a_fresh_account(self) -> None:
+        empty_relationships = RelationshipAccountStore(
+            self.data_dir / "fresh-relationships.db",
+            active_migration_epoch=self.epoch,
+            clock=lambda: 1_786_291_200.0,
+        )
+        worker = MigrationReplayWorker(
+            outbox=self.outbox,
+            coordinator=self.coordinator,
+            relationship_store=empty_relationships,
+            registry=self.registry,
+            migration_epoch=self.epoch,
+            policy_version=POLICY,
+        )
+        self.producer.emit_relationship(
+            registry=self.registry,
+            user=self._user(score=1),
+            requested_delta=1,
+            reason_code="fast_inbound",
+            source_revision=1,
+            result={
+                "changed": True,
+                "delta": 1,
+                "entry": {
+                    "event_key": "b" * 24,
+                    "reason_code": "fast_inbound",
+                    "score_before": 0,
+                    "score_after": 1,
+                },
+            },
+        )
+
+        result = worker.run_batch()
+
+        account = empty_relationships.account(self.context)
+        self.assertEqual(("ok", 1), (result["status"], result["count"]))
+        self.assertEqual(1, account["relationship_score"])
+        self.assertEqual("inbound", account["relationship_ledger"][-1]["reason_code"])
+
+    def test_later_relationship_event_does_not_bootstrap_a_missing_account(self) -> None:
+        empty_relationships = RelationshipAccountStore(
+            self.data_dir / "missing-relationships.db",
+            active_migration_epoch=self.epoch,
+            clock=lambda: 1_786_291_200.0,
+        )
+        worker = MigrationReplayWorker(
+            outbox=self.outbox,
+            coordinator=self.coordinator,
+            relationship_store=empty_relationships,
+            registry=self.registry,
+            migration_epoch=self.epoch,
+            policy_version=POLICY,
+        )
+        self.producer.emit_relationship(
+            registry=self.registry,
+            user=self._user(score=1),
+            requested_delta=1,
+            reason_code="inbound",
+            source_revision=1,
+            result={
+                "changed": True,
+                "delta": 1,
+                "entry": {"event_key": "c" * 24, "score_before": 0, "score_after": 1},
+            },
+        )
+        first = self.outbox.pending(self.epoch)[0]
+        self.outbox.mark_applied(first.event_id, self.epoch, target_revision=1)
+        self.producer.emit_relationship(
+            registry=self.registry,
+            user=self._user(score=2),
+            requested_delta=1,
+            reason_code="inbound",
+            source_revision=2,
+            result={
+                "changed": True,
+                "delta": 1,
+                "entry": {"event_key": "d" * 24, "score_before": 1, "score_after": 2},
+            },
+        )
+
+        result = worker.run_batch()
+
+        self.assertEqual("paused", result["status"])
+        self.assertEqual("relationship_account_missing", result["error_code"])
+        with self.assertRaisesRegex(Exception, "relationship_account_missing"):
+            empty_relationships.account(self.context)
+
+    def test_invalid_first_relationship_event_does_not_leave_a_baseline_account(self) -> None:
+        empty_relationships = RelationshipAccountStore(
+            self.data_dir / "invalid-relationships.db",
+            active_migration_epoch=self.epoch,
+            clock=lambda: 1_786_291_200.0,
+        )
+        worker = MigrationReplayWorker(
+            outbox=self.outbox,
+            coordinator=self.coordinator,
+            relationship_store=empty_relationships,
+            registry=self.registry,
+            migration_epoch=self.epoch,
+            policy_version=POLICY,
+        )
+        self.producer.emit_relationship(
+            registry=self.registry,
+            user=self._user(score=0),
+            requested_delta=1,
+            reason_code="inbound",
+            source_revision=1,
+            result={
+                "changed": True,
+                "delta": 0,
+                "entry": {"event_key": "e" * 24, "score_before": 0, "score_after": 0},
+            },
+        )
+
+        result = worker.run_batch()
+
+        self.assertEqual("paused", result["status"])
+        self.assertEqual("relationship_legacy_event_invalid", result["error_code"])
+        with self.assertRaisesRegex(Exception, "relationship_account_missing"):
+            empty_relationships.account(self.context)
+
     def test_pre_upgrade_private_event_hash_remains_replayable(self) -> None:
         proof = {
             "event_key": "z" * 24,

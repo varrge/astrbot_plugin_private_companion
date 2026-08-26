@@ -140,16 +140,29 @@ class MigrationReplayWorker:
                     or admission.admitted_delta != payload.get("applied_delta")
                 ):
                     raise MigrationReplayError("migration_replay_group_admission_invalid")
-            result = self.relationship_store.replay_legacy_event(
-                context,
-                event_id=item.event_id,
-                reason_code=payload.get("reason_code"),
-                requested_delta=payload.get("requested_delta"),
-                applied_delta=payload.get("applied_delta"),
-                score_before=payload.get("score_before"),
-                score_after=payload.get("score_after"),
+            replay = {
+                "event_id": item.event_id,
+                "reason_code": payload.get("reason_code"),
+                "requested_delta": payload.get("requested_delta"),
+                "applied_delta": payload.get("applied_delta"),
+                "score_before": payload.get("score_before"),
+                "score_after": payload.get("score_after"),
                 **common,
-            )
+            }
+            try:
+                result = self.relationship_store.replay_legacy_event(context, **replay)
+            except RelationshipNotFound:
+                if item.source_revision != 1:
+                    raise
+                self.relationship_store.create_account(
+                    context,
+                    operation_id=f"{item.event_id}-baseline",
+                    actor="migration",
+                    score=payload.get("score_before"),
+                    legacy_snapshot=True,
+                    **common,
+                )
+                result = self.relationship_store.replay_legacy_event(context, **replay)
             if result.applied_delta != payload.get("applied_delta") or result.score != payload.get("score_after"):
                 raise MigrationReplayError("migration_replay_event_result_mismatch")
         elif operation == "relationship_legacy_snapshot":
