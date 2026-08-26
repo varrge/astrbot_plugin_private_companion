@@ -514,6 +514,40 @@ class MigrationReplayTests(unittest.TestCase):
         self.assertEqual(10, self.relationships.account(self.context)["relationship_score"])
         self.assertEqual(3, self.outbox.stream_revision(f"relationship:{self.person_id}", self.epoch))
 
+    def test_gap_recovery_runs_again_after_draining_existing_relationship_backlog(self) -> None:
+        live_state = {
+            "relationship_role": "friend", "relationship_mode": "normal",
+            "relationship_score": 12, "positive_stage_cap_key": "intimate",
+            "daily_totals": {"day": "2026-08-10", "positive": 2, "negative": 0},
+            "last_effective_at": 1_700_000_000.0,
+        }
+        worker = MigrationReplayWorker(
+            outbox=self.outbox, coordinator=self.coordinator,
+            relationship_store=self.relationships, registry=self.registry,
+            legacy_relationship_resolver=lambda _person_id: dict(live_state),
+            enable_gap_recovery=True,
+            migration_epoch=self.epoch, policy_version=POLICY,
+        )
+        self.producer.emit_relationship(
+            registry=self.registry, user=self._user(), requested_delta=4,
+            reason_code="inbound", source_revision=1,
+            result={
+                "changed": True, "delta": 2,
+                "entry": {"event_key": "i" * 24, "score_before": 10, "score_after": 12},
+            },
+        )
+
+        first = worker.run_batch()
+        second = worker.run_batch()
+
+        stream = f"relationship:{self.person_id}"
+        account = self.relationships.account(self.context)
+        self.assertEqual("ok", first["status"])
+        self.assertGreaterEqual(first["recovered"], 1)
+        self.assertEqual("ok", second["status"])
+        self.assertEqual(0, self.outbox.backlog_for_stream(stream, self.epoch))
+        self.assertEqual("intimate", account["relationship_positive_stage_cap_key"])
+
     def test_gap_recovery_captures_uncaptured_link_and_unlink_tombstone(self) -> None:
         worker = MigrationReplayWorker(
             outbox=self.outbox, coordinator=self.coordinator,

@@ -562,6 +562,12 @@ class MigrationReplayWorker:
                 self._observe_batch(started, mismatch=True)
                 return {"status": "paused", "applied": applied, "error_code": str(exc).split(":", 1)[0]}
         try:
+            recovered += self.recover_gaps()
+        except Exception as exc:
+            code = self._pause_reconciliation(exc)
+            self._observe_batch(started, mismatch=True)
+            return {"status": "paused", "applied": applied, "error_code": code}
+        try:
             reconciled = self.reconcile_all()
         except Exception as exc:
             code = self._pause_reconciliation(exc)
