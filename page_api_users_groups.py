@@ -801,6 +801,11 @@ class PrivateCompanionPageApiUsersGroupsMixin:
             async with self.plugin._data_lock:
                 save_sections = {"users"}
                 user = self.plugin._get_user(user_id)
+                relationship_update_requested = any(
+                    key in payload
+                    for key in ("relationship_role", "relationship_mode", "relationship_score", "companion_intimacy")
+                )
+                user_before_relationship_update = deepcopy(user) if relationship_update_requested else None
                 private_memory_mutation = any(
                     bool(payload.get(key))
                     for key in (
@@ -1114,16 +1119,21 @@ class PrivateCompanionPageApiUsersGroupsMixin:
                     if callable(voice_refresher):
                         voice_refresher()
                         save_sections.add("expression_voice_profile")
-                if any(
-                    key in payload
-                    for key in ("relationship_role", "relationship_mode", "relationship_score", "companion_intimacy")
-                ):
+                if relationship_update_requested:
                     snapshot_emitter = getattr(self.plugin, "_req041_emit_relationship_snapshot", None)
                     if callable(snapshot_emitter):
-                        snapshot_emitter(
+                        snapshot_result = snapshot_emitter(
                             user,
                             reason_code="administrator_relationship_update",
                         )
+                        snapshot_status = str(snapshot_result.get("status") or "") if isinstance(snapshot_result, dict) else ""
+                        snapshot_code = str(snapshot_result.get("code") or "") if isinstance(snapshot_result, dict) else ""
+                        if snapshot_status not in {"enqueued", "duplicate"} and snapshot_code != "dual_write_not_active":
+                            user.clear()
+                            user.update(user_before_relationship_update or {})
+                            return self._error(
+                                f"关系账户同步失败（{self._single_line(snapshot_code or snapshot_status, 80) or 'unknown'}），本次修改未保存"
+                            )
                 if private_memory_mutation and private_memory_managed:
                     committer = getattr(
                         self.plugin, "_req041_commit_authoritative_private_memory", None

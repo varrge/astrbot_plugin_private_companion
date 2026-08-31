@@ -140,6 +140,7 @@ class _Plugin:
         self.data = {"users": {"10001": user}}
         self._data_lock = _AsyncLock()
         self.saved = 0
+        self.relationship_snapshot_result = {"status": "enqueued", "source_revision": 1}
 
     def _get_user(self, user_id: str) -> dict[str, Any]:
         return self.data["users"][user_id]
@@ -180,7 +181,17 @@ class _Plugin:
             user.pop("persona_relationship_prompts", None)
         return {"ok": True}
 
-    def _save_data_sync(self) -> None:
+    def _req041_emit_relationship_snapshot(
+        self,
+        _user: dict[str, Any],
+        *,
+        reason_code: str,
+    ) -> dict[str, Any]:
+        del reason_code
+        return dict(self.relationship_snapshot_result)
+
+    def _save_data_sync(self, *, sections: set[str] | None = None) -> None:
+        del sections
         self.saved += 1
 
 
@@ -240,6 +251,21 @@ class Req028UserUpdateContractTests(unittest.TestCase):
         self.assertEqual(500, user["relationship_score"])
         self.assertEqual("administrator", user["relationship_ledger"][-1]["source"])
         self.assertEqual(500, user["relationship_ledger"][-1]["score_after"])
+
+    def test_relationship_update_fails_closed_when_snapshot_is_not_enqueued(self) -> None:
+        base = {"relationship_role": "friend", "relationship_mode": "normal", "relationship_score": 4}
+        host = _Host(copy.deepcopy(base))
+        host.plugin.relationship_snapshot_result = {
+            "status": "skipped",
+            "code": "relationship_identity_pending",
+        }
+        REQUEST.payload = {"user_id": "10001", "companion_intimacy": 400}
+
+        result = asyncio.run(host.update_user())
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(base, host.plugin.data["users"]["10001"])
+        self.assertEqual(0, host.plugin.saved)
 
     def test_owner_only_interaction_bands_are_rejected_server_side(self) -> None:
         friend = {"relationship_role": "friend", "relationship_mode": "normal", "relationship_score": 0}
