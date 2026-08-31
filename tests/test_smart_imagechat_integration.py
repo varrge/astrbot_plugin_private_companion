@@ -215,11 +215,13 @@ class _ReactionHarness(SceneContextMixin, LlmToolActionsMixin):
         sent: bool = True,
         partial: bool = False,
         uncertain: bool = False,
+        combined_uncertain: bool = False,
     ) -> None:
         self.api = api
         self.sent = sent
         self.partial = partial
         self.uncertain = uncertain
+        self.combined_uncertain = combined_uncertain
         self._data_lock = asyncio.Lock()
         self.users = {"10001": {}}
         self.data = {
@@ -251,7 +253,9 @@ class _ReactionHarness(SceneContextMixin, LlmToolActionsMixin):
             "partial": self.partial,
             "uncertain": self.uncertain,
             "image_uncertain": bool(self.uncertain and not self.sent),
-            "caption_uncertain": bool(self.uncertain and self.sent),
+            "caption_uncertain": bool(
+                self.uncertain and (self.sent or self.combined_uncertain)
+            ),
             "caption_sent": bool(self.partial and not self.sent),
             "destination": "current",
             "message": (
@@ -272,7 +276,7 @@ class _ReactionHarness(SceneContextMixin, LlmToolActionsMixin):
     def _remember_recent_photo_share_snapshot(user, **kwargs) -> None:
         user["last_photo_share_snapshot"] = dict(kwargs)
 
-    def _save_data_sync(self) -> None:
+    def _save_data_sync(self, **_kwargs) -> None:
         self.saved = True
 
     @staticmethod
@@ -287,7 +291,7 @@ class _ReactionHarness(SceneContextMixin, LlmToolActionsMixin):
 
 
 def _reaction_log_payloads(log_info) -> list[dict[str, object]]:
-    prefix = "[PrivateCompanion][ReactionExpression] %s"
+    prefix = "[ReactionExpression] %s"
     payloads: list[dict[str, object]] = []
     for call in log_info.call_args_list:
         if len(call.args) < 2 or call.args[0] != prefix:
@@ -1461,6 +1465,46 @@ class SmartImageChatIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(payload["caption_uncertain"])
         self.assertIn("不要重复正文", payload["final_response_instruction"])
         self.assertNotIn("请输出原完整正文", payload["final_response_instruction"])
+
+    async def test_reaction_combined_timeout_reserves_caption_and_rejects_retry(self) -> None:
+        api = _FakeSmartImageAPI(self.image_path)
+        harness = _ReactionHarness(
+            api,
+            sent=False,
+            uncertain=True,
+            combined_uncertain=True,
+        )
+        event = _FakeEvent()
+        module = SimpleNamespace(get_smart_imagechat_api=lambda: api)
+
+        with patch(
+            "astrbot_plugin_private_companion.llm_tool_actions.get_reaction_asset_library",
+            return_value=module,
+        ):
+            payload = json.loads(
+                await harness._pc_find_reaction_image_impl(
+                    event,
+                    query="无语反应图",
+                    caption="这张应该很贴切。",
+                )
+            )
+            retry = json.loads(
+                await harness._pc_find_reaction_image_impl(
+                    event,
+                    query="无语反应图",
+                    caption="这张应该很贴切。",
+                )
+            )
+
+        self.assertEqual("delivery_uncertain", payload["status"])
+        self.assertTrue(payload["caption_uncertain"])
+        self.assertIn("不要重复", payload["final_response_instruction"])
+        self.assertEqual(
+            "这张应该很贴切。",
+            event._private_companion_photo_tool_caption_maybe_delivered,
+        )
+        self.assertEqual("delivery_uncertain", retry["status"])
+        self.assertEqual(1, harness.deliveries)
 
     def test_prompt_prefers_library_for_existing_meme_and_generation_for_new_sticker(self) -> None:
         harness = _ReactionHarness(_FakeSmartImageAPI(self.image_path))

@@ -16,7 +16,6 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
 from astrbot.api.event import MessageChain
 from astrbot.core.platform.message_session import MessageSession
@@ -76,6 +75,9 @@ from .reaction_expression import (
     reserve_reaction_expression_intent,
 )
 from .reaction_asset_library import ReactionAssetLibrary, get_reaction_asset_library
+from .logging_util import get_module_logger
+
+logger = get_module_logger(__name__)
 
 
 PHOTO_TOOL_SILENT_SENTINEL = "[[PC_PHOTO_SENT_NO_FOLLOWUP]]"
@@ -361,6 +363,24 @@ class LlmToolActionsMixin:
             return False
         return explicit_request or self._character_photo_request_matches(compact)
 
+    def _photo_generation_runtime_available(self) -> bool:
+        """Require the optional Image runtime only on the production host."""
+        required = getattr(self, "_image_companion_required", None)
+        if not callable(required):
+            return True
+        try:
+            if not bool(required()):
+                return True
+        except Exception:
+            return False
+        available = getattr(self, "_image_companion_available", None)
+        if not callable(available):
+            return False
+        try:
+            return bool(available())
+        except Exception:
+            return False
+
     def _media_delivery_truth_instruction(self) -> str:
         sections = self._media_delivery_truth_prompt_sections()
         return "".join(
@@ -371,7 +391,10 @@ class LlmToolActionsMixin:
     def _media_delivery_truth_prompt_sections(self) -> list[dict[str, Any]]:
         if not getattr(self, "enabled", False):
             return []
-        photo_enabled = bool(runtime_persona_setting(self, 'enable_photo_text_action', False))
+        photo_enabled = bool(
+            runtime_persona_setting(self, 'enable_photo_text_action', False)
+            and self._photo_generation_runtime_available()
+        )
         sections = [
             prompt_section(
                 "内部历史标记",
@@ -419,7 +442,7 @@ class LlmToolActionsMixin:
         )
         if asset is None:
             logger.debug(
-                "[PrivateCompanion] Q6 自有反应图未命中: status=%s",
+                "Q6 自有反应图未命中: status=%s",
                 status,
             )
             return None
@@ -838,7 +861,10 @@ class LlmToolActionsMixin:
         if not getattr(self, "enabled", False):
             return ""
         reaction_enabled = self._reaction_image_provider_available()
-        photo_enabled = bool(runtime_persona_setting(self, 'enable_photo_text_action', False))
+        photo_enabled = bool(
+            runtime_persona_setting(self, 'enable_photo_text_action', False)
+            and self._photo_generation_runtime_available()
+        )
         mode = _single_line(runtime_persona_setting(self, 'natural_language_photo_generation_mode', "tool_first"), 40).lower()
         photo_enabled = photo_enabled and mode != "off" and not spontaneous_only
         if not reaction_enabled and not photo_enabled and spontaneous_only:
@@ -981,6 +1007,40 @@ class LlmToolActionsMixin:
         if callable(cue_cleaner):
             cleaned = cue_cleaner(cleaned)
         return _single_line(cleaned, max(1, int(limit or 120)))
+
+    @staticmethod
+    def _record_photo_tool_delivery_state(
+        event: AstrMessageEvent,
+        delivery: dict[str, Any],
+        caption: str,
+    ) -> None:
+        """Reserve delivered/ambiguous media and allow only a definitely missing caption."""
+        sent = bool(delivery.get("sent"))
+        partial = bool(delivery.get("partial"))
+        image_uncertain = bool(delivery.get("image_uncertain"))
+        caption_uncertain = bool(delivery.get("caption_uncertain"))
+        caption_sent = bool(delivery.get("caption_sent"))
+        caption = str(caption or "").strip()
+        if sent or image_uncertain or caption_sent:
+            setattr(event, "_private_companion_photo_tool_delivery_reserved", True)
+        if sent:
+            setattr(event, "_private_companion_photo_tool_sent", True)
+        if caption_uncertain and caption:
+            setattr(
+                event,
+                "_private_companion_photo_tool_caption_maybe_delivered",
+                caption,
+            )
+        if sent and partial and caption and not caption_sent and not caption_uncertain:
+            setattr(event, "_private_companion_photo_tool_caption_recovery", caption)
+        elif hasattr(event, "_private_companion_photo_tool_caption_recovery"):
+            delattr(event, "_private_companion_photo_tool_caption_recovery")
+        if sent:
+            setattr(
+                event,
+                "_private_companion_photo_tool_sent_caption",
+                caption if caption_sent or caption_uncertain or not partial else "",
+            )
 
     @staticmethod
     def _photo_caption_is_generic(value: Any) -> bool:
@@ -1293,7 +1353,7 @@ class LlmToolActionsMixin:
             except Exception:
                 pass
             logger.warning(
-                "[PrivateCompanion] 当前媒体扩展名规范化失败: file=%s error=%s",
+                "当前媒体扩展名规范化失败: file=%s error=%s",
                 path.name,
                 _single_line(exc, 160),
             )
@@ -1345,6 +1405,20 @@ class LlmToolActionsMixin:
                     "message": "本轮已经发送过媒体，不再重复投递。",
                     "same_turn_retry_allowed": False,
                     "final_response_instruction": f"不要追加回执或正文，只输出 {PHOTO_TOOL_SILENT_SENTINEL}。",
+                },
+                ensure_ascii=False,
+            )
+        if bool(getattr(event, "_private_companion_photo_tool_delivery_reserved", False)):
+            return json.dumps(
+                {
+                    "status": "delivery_uncertain",
+                    "success": False,
+                    "sent": False,
+                    "delivery_uncertain": True,
+                    "message": "本轮已有图片发送回执未确认，为避免重复投递不再发送。",
+                    "must_not_claim_sent": True,
+                    "same_turn_retry_allowed": False,
+                    "final_response_instruction": "不要重复图片或说明文字，也不要断言发送成功或失败。",
                 },
                 ensure_ascii=False,
             )
@@ -1439,13 +1513,26 @@ class LlmToolActionsMixin:
                         target_id=target_user,
                         chain=chain,
                     )
+                    error_text = _single_line(
+                        error.get("message") if isinstance(error, dict) else error,
+                        180,
+                    )
+                    error_uncertain = bool(
+                        isinstance(error, dict) and error.get("uncertain")
+                    )
                     delivery = {
                         "sent": bool(ok),
+                        "uncertain": error_uncertain,
+                        "image_uncertain": bool(error_uncertain and not ok),
+                        "caption_uncertain": bool(
+                            error_uncertain and not ok and visible_caption
+                        ),
+                        "caption_sent": bool(ok and visible_caption),
                         "destination": "requester_private",
                         "message": (
                             "图片已私聊发送给当前请求者"
                             if ok
-                            else f"图片私聊发送失败：{_single_line(error, 180) or '没有可用私聊会话'}"
+                            else f"图片私聊发送失败：{error_text or '没有可用私聊会话'}"
                         ),
                         "target_umo": _single_line(used_umo, 160),
                     }
@@ -1470,12 +1557,7 @@ class LlmToolActionsMixin:
         caption_sent = bool(delivery.get("caption_sent"))
         if sent:
             sent_paths.add(path_key)
-            setattr(event, "_private_companion_photo_tool_sent", True)
-            setattr(
-                event,
-                "_private_companion_photo_tool_sent_caption",
-                "" if partial else visible_caption,
-            )
+        self._record_photo_tool_delivery_state(event, delivery, visible_caption)
         payload = {
             "status": "delivery_uncertain" if uncertain and not sent else "partial_success" if partial else "success" if sent else "delivery_failed",
             "success": sent,
@@ -1490,10 +1572,10 @@ class LlmToolActionsMixin:
             "must_not_claim_sent": not sent,
             "same_turn_retry_allowed": False,
             "final_response_instruction": (
-                f"图片及可选 caption 已作为本轮唯一可见回复发送，只输出 {PHOTO_TOOL_SILENT_SENTINEL}。"
+                "caption 发送回执未确认。不要重复 caption 或图片，也不要断言它们已成功或失败。"
+                if caption_uncertain
+                else f"图片及可选 caption 已作为本轮唯一可见回复发送，只输出 {PHOTO_TOOL_SILENT_SENTINEL}。"
                 if sent and not partial
-                else "图片已发送，但 caption 发送回执未确认。不要重复 caption，也不要断言 caption 已成功或失败。"
-                if sent and caption_uncertain
                 else "图片已发送，但 caption 未成功送达。请输出原 caption，不要声称它已随图片发送。"
                 if sent
                 else "caption 已发送，但图片发送回执未确认。不要重复 caption，不要断言图片成功或失败，也不要再次发送。"
@@ -1921,7 +2003,7 @@ class LlmToolActionsMixin:
             return cleaned
         if inventory_query:
             logger.warning(
-                "[PrivateCompanion] 资料柜查询未形成可信正文，已按本地真实库存回答: attempted=%s status=%s inventory_complete=%s session=%s",
+                "资料柜查询未形成可信正文，已按本地真实库存回答: attempted=%s status=%s inventory_complete=%s session=%s",
                 bool(getattr(event, "private_companion_creative_work_tool_attempted", False)),
                 _single_line(getattr(event, "private_companion_creative_work_tool_status", ""), 24) or "none",
                 inventory_complete,
@@ -1931,7 +2013,7 @@ class LlmToolActionsMixin:
         if bool(getattr(event, "private_companion_creative_work_tool_attempted", False)):
             return "我这次没能实际读取到对应的创作原文，先不凭印象乱讲。你可以再告诉我准确标题或第几部分，我读到后再认真和你说。"
         logger.warning(
-            "[PrivateCompanion] 指定创作问答未实际调用读取工具，已阻止凭片段作答: session=%s",
+            "指定创作问答未实际调用读取工具，已阻止凭片段作答: session=%s",
             _single_line(getattr(event, "unified_msg_origin", ""), 120) or "unknown",
         )
         return "我这次还没能实际读取到对应的创作原文，先不凭印象乱讲。你可以再告诉我准确标题或第几部分，我读到后再认真和你说。"
@@ -2241,7 +2323,7 @@ class LlmToolActionsMixin:
             return raw, None
         setattr(event, "_private_companion_plaintext_tool_checked", True)
         logger.warning(
-            "[PrivateCompanion] 检测到模型将工具调用写入普通正文，已阻止外发: session=%s tools=%s",
+            "检测到模型将工具调用写入普通正文，已阻止外发: session=%s tools=%s",
             _single_line(getattr(event, "unified_msg_origin", ""), 120) or "unknown",
             ",".join(call.get("name", "") for call in calls),
         )
@@ -2293,7 +2375,7 @@ class LlmToolActionsMixin:
                 result = {"status": "error", "sent": False, "message": "生图工具返回无法解析"}
         except Exception as exc:
             logger.error(
-                "[PrivateCompanion] 明文生图工具调用恢复失败: session=%s error=%s",
+                "明文生图工具调用恢复失败: session=%s error=%s",
                 _single_line(getattr(event, "unified_msg_origin", ""), 120) or "unknown",
                 _single_line(exc, 160),
                 exc_info=True,
@@ -2305,7 +2387,7 @@ class LlmToolActionsMixin:
         if sent:
             setattr(event, "_private_companion_plaintext_photo_sent", True)
             logger.info(
-                "[PrivateCompanion] 已恢复并执行明文生图工具调用: session=%s",
+                "已恢复并执行明文生图工具调用: session=%s",
                 _single_line(getattr(event, "unified_msg_origin", ""), 120) or "unknown",
             )
             return cleaned, recovery
@@ -2365,7 +2447,7 @@ class LlmToolActionsMixin:
             else:
                 return False
         except Exception as exc:
-            logger.warning("[PrivateCompanion] 便签请求移除 future_task 失败: %s", _single_line(exc, 160))
+            logger.warning("便签请求移除 future_task 失败: %s", _single_line(exc, 160))
             return False
         return True
 
@@ -2383,10 +2465,14 @@ class LlmToolActionsMixin:
         # Current-media delivery is only meaningful after an explicit request
         # caused another tool to produce a local image in this same turn.
         blocked = {"pc_send_current_media"}
+        # Distinguish "not evaluated" (ordinary passive turn, keep the media
+        # tools for regular regeneration/expression use) from "evaluated":
+        # an evaluated reaction turn must hide the automatic reaction-media
+        # tools regardless of whether it was authorized. An authorized turn
+        # switches to the internal response tag, while a denied turn must not
+        # fall through the legacy media-tool path. Explicit media requests
+        # were already returned above and keep every tool visible.
         if reaction_evaluated:
-            # Once the spontaneous offer gate has been evaluated, keep the
-            # model on the single-pass path. Explicit media requests bypass
-            # this function via ``explicit_media_request=True``.
             blocked.update({"pc_generate_photo", "pc_find_reaction_image"})
         tool_set = getattr(req, "func_tool", None)
         if tool_set is None:
@@ -2423,7 +2509,7 @@ class LlmToolActionsMixin:
                 removed.append(name)
             except Exception as exc:
                 logger.debug(
-                    "[PrivateCompanion] 裁剪实验性表情工具失败: tool=%s error=%s",
+                    "裁剪实验性表情工具失败: tool=%s error=%s",
                     name,
                     _single_line(exc, 160),
                 )
@@ -2508,7 +2594,7 @@ class LlmToolActionsMixin:
         allowed = bool(is_private and requester_id and self._is_private_companion_owner_user_id(requester_id))
         if not allowed:
             logger.info(
-                "[PrivateCompanion] 便签管理权限未通过: private=%s sender=%s umo=%s",
+                "便签管理权限未通过: private=%s sender=%s umo=%s",
                 is_private,
                 requester_id or "-",
                 _single_line(getattr(event, "unified_msg_origin", ""), 120),
@@ -3008,13 +3094,13 @@ class LlmToolActionsMixin:
                     setattr(event, "private_companion_memo_reminder_saved", True)
                 except Exception as exc:
                     logger.warning(
-                        "[PrivateCompanion] 便签提醒已保存但无法写入本轮去重标记: user=%s error=%s",
+                        "便签提醒已保存但无法写入本轮去重标记: user=%s error=%s",
                         requester_id,
                         _single_line(exc, 160),
                     )
                 else:
                     logger.info(
-                        "[PrivateCompanion] 便签提醒已保存,本轮将抑制重复临时定时: user=%s note=%s action=%s",
+                        "便签提醒已保存,本轮将抑制重复临时定时: user=%s note=%s action=%s",
                         requester_id,
                         _single_line(affected.get("id"), 64) or "-",
                         action_key,
@@ -3040,7 +3126,7 @@ class LlmToolActionsMixin:
         except ValueError as exc:
             return json.dumps({"status": "invalid", "saved": False, "message": str(exc)}, ensure_ascii=False)
         except Exception as exc:
-            logger.error("[PrivateCompanion] 聊天便签操作失败: %s", _single_line(exc, 160), exc_info=True)
+            logger.error("聊天便签操作失败: %s", _single_line(exc, 160), exc_info=True)
             return json.dumps({"status": "error", "saved": False, "message": f"便签操作失败: {_single_line(exc, 120)}"}, ensure_ascii=False)
 
     async def _note_photo_tool_quota_attempt(
@@ -3118,6 +3204,21 @@ class LlmToolActionsMixin:
                     known_paths=known_paths,
                 ),
                 ensure_ascii=ensure_ascii,
+            )
+
+        if not self._photo_generation_runtime_available():
+            return public_receipt(
+                {
+                    "status": "unavailable",
+                    "success": False,
+                    "generated": False,
+                    "sent": False,
+                    "error_code": "image_extension_unavailable",
+                    "message": "生图扩展未安装、未启用或尚未就绪。",
+                    "must_not_claim_sent": True,
+                    "final_response_instruction": "自然说明当前不能生成图片，不要声称图片已经生成或发送，也不要在本轮重试。",
+                },
+                ensure_ascii=False,
             )
 
         tool_started_at = time.monotonic()
@@ -3448,6 +3549,31 @@ class LlmToolActionsMixin:
             return default
 
         send_image = bool_arg(send, True)
+        if send_image and bool(
+            getattr(event, "_private_companion_photo_tool_delivery_reserved", False)
+            or getattr(event, "_private_companion_photo_tool_sent", False)
+        ):
+            already_sent = bool(
+                getattr(event, "_private_companion_photo_tool_sent", False)
+            )
+            return public_receipt(
+                {
+                    "status": "already_sent" if already_sent else "delivery_uncertain",
+                    "success": already_sent,
+                    "generated": False,
+                    "sent": already_sent,
+                    "delivery_uncertain": not already_sent,
+                    "message": (
+                        "本轮已经发送过图片，不再重复生成或发送。"
+                        if already_sent
+                        else "本轮已有图片发送回执未确认，不再重复生成或发送。"
+                    ),
+                    "must_not_claim_sent": not already_sent,
+                    "same_turn_retry_allowed": False,
+                    "final_response_instruction": "不要重复图片或说明文字。",
+                },
+                ensure_ascii=False,
+            )
         if send_image:
             marker = getattr(self, "_mark_smart_imagechat_skip_proactive_emoji", None)
             if callable(marker):
@@ -3508,7 +3634,7 @@ class LlmToolActionsMixin:
                         ]
                 except Exception as exc:
                     logger.info(
-                        "[PrivateCompanion] 合影关系网角色参考图解析失败，继续检查本轮图片: %s",
+                        "合影关系网角色参考图解析失败，继续检查本轮图片: %s",
                         _single_line(exc, 160),
                     )
             has_named_role_reference = bool(role_reference_candidates)
@@ -3572,7 +3698,7 @@ class LlmToolActionsMixin:
                     stable = await resolver(source, stem=f"tool_{index + 1}", event=event, trusted=False)
                 except Exception as exc:
                     logger.info(
-                        "[PrivateCompanion] tool reference %s rejected: %s",
+                        "tool reference %s rejected: %s",
                         index + 1,
                         _single_line(exc, 160),
                     )
@@ -3586,18 +3712,18 @@ class LlmToolActionsMixin:
                     )
                 except Exception as exc:
                     logger.info(
-                        "[PrivateCompanion] current-event reference %s could not be persisted: %s",
+                        "current-event reference %s could not be persisted: %s",
                         index + 1,
                         _single_line(exc, 160),
                     )
                 if stable:
                     logger.info(
-                        "[PrivateCompanion] accepted model reference after exact current-event source verification: index=%s",
+                        "accepted model reference after exact current-event source verification: index=%s",
                         index + 1,
                     )
             if not stable:
                 logger.warning(
-                    "[PrivateCompanion] model-controlled image reference rejected: source=%s",
+                    "model-controlled image reference rejected: source=%s",
                     _single_line(source, 200),
                 )
                 return public_receipt(
@@ -3735,7 +3861,7 @@ class LlmToolActionsMixin:
                 )
             except Exception as exc:
                 logger.debug(
-                    "[PrivateCompanion] tool 生图读取提示词格式失败，保留原始提示词: %s",
+                    "tool 生图读取提示词格式失败，保留原始提示词: %s",
                     _single_line(exc, 160),
                 )
                 prompt_format_mode = "traditional"
@@ -3810,7 +3936,7 @@ class LlmToolActionsMixin:
                 "本次工具调用没有生成或发送图片。"
             )
             logger.warning(
-                "[PrivateCompanion] pc_generate_photo 在外层工具超时前主动结束: session=%s timeout=%.1fs budget=%.1fs",
+                "pc_generate_photo 在外层工具超时前主动结束: session=%s timeout=%.1fs budget=%.1fs",
                 session_key,
                 outer_timeout,
                 generation_timeout,
@@ -3939,6 +4065,7 @@ class LlmToolActionsMixin:
             )
             if fallback_message:
                 message = f"{message}\n{fallback_message}".strip()
+            message = self._sanitize_photo_tool_caption(message, limit=120)
             trace_writer = getattr(self, "_append_photo_generation_trace_event", None)
             if callable(trace_writer):
                 trace_writer(
@@ -3964,7 +4091,7 @@ class LlmToolActionsMixin:
                 except Exception:
                     pass
                 logger.info(
-                    "[PrivateCompanion] pc_generate_photo 成图已交由主动发送链统一投递: session=%s kind=%s",
+                    "pc_generate_photo 成图已交由主动发送链统一投递: session=%s kind=%s",
                     session_key,
                     intent_kind,
                 )
@@ -3982,7 +4109,7 @@ class LlmToolActionsMixin:
                         "message": f"图片发送失败：{_single_line(exc, 180) or '未知错误'}",
                     }
                     logger.warning(
-                        "[PrivateCompanion] pc_generate_photo 图片投递异常: session=%s err=%s",
+                        "pc_generate_photo 图片投递异常: session=%s err=%s",
                         session_key,
                         _single_line(exc, 180),
                     )
@@ -4008,16 +4135,10 @@ class LlmToolActionsMixin:
                         "review_label": delivery.get("review_label"),
                     },
                 )
-            if sent:
-                try:
-                    setattr(event, "_private_companion_photo_tool_sent", True)
-                    setattr(
-                        event,
-                        "_private_companion_photo_tool_sent_caption",
-                        "" if delivery_partial else message,
-                    )
-                except Exception:
-                    pass
+            try:
+                self._record_photo_tool_delivery_state(event, delivery, message)
+            except Exception:
+                pass
         if callable(annotator):
             annotator(
                 image_path=image_path,
@@ -4129,10 +4250,10 @@ class LlmToolActionsMixin:
             "must_not_claim_sent": not sent,
             "same_turn_retry_allowed": False,
             "final_response_instruction": (
-                f"图片及可选的自然 caption 已作为本轮唯一可见回复发送。最终回复不要留空，只输出 {PHOTO_TOOL_SILENT_SENTINEL}。"
+                "自然 caption 发送回执未确认。不要重复 caption 或图片，也不要断言它们已成功或失败。"
+                if caption_uncertain
+                else f"图片及可选的自然 caption 已作为本轮唯一可见回复发送。最终回复不要留空，只输出 {PHOTO_TOOL_SILENT_SENTINEL}。"
                 if sent and not delivery_partial
-                else "图片已发送，但自然 caption 发送回执未确认。不要重复 caption，也不要断言 caption 已成功或失败。"
-                if sent and caption_uncertain
                 else "图片已发送，但自然 caption 未成功送达。最终回复请输出原自然 caption，不要声称它已随图片发送。"
                 if sent
                 else "自然 caption 已发送，但图片发送回执未确认。不要重复 caption，不要断言图片成功或失败，也不要再次发送。"
@@ -4141,6 +4262,8 @@ class LlmToolActionsMixin:
                 if delivery_partial
                 else f"图片已生成并交给主动发送链；只有非回执的自然 caption 才会随图发送。不要输出状态回执，只输出 {PHOTO_TOOL_SILENT_SENTINEL}。"
                 if delivery_deferred
+                else "图片发送回执未确认。不要重复图片或自然 caption，也不要断言发送成功或失败。"
+                if delivery_uncertain
                 else ""
             ),
         }
@@ -4174,7 +4297,7 @@ class LlmToolActionsMixin:
             if policy_refusal:
                 public_error = "图片服务拒绝了这次画面描述，本次没有生成或发送图片。"
                 logger.warning(
-                    "[PrivateCompanion] pc_generate_photo 被图片服务策略拒绝: backend=%s error=%s",
+                    "pc_generate_photo 被图片服务策略拒绝: backend=%s error=%s",
                     _single_line(backend_name, 80),
                     note_text,
                 )
@@ -4547,7 +4670,7 @@ class LlmToolActionsMixin:
                         digits,
                     )
             logger.info(
-                "[PrivateCompanion][ReactionExpression] %s",
+                "[ReactionExpression] %s",
                 json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
             )
         except Exception:
@@ -5298,7 +5421,7 @@ class LlmToolActionsMixin:
                 ):
                     return provider, configured
             logger.warning(
-                "[PrivateCompanion] Embedding Provider 不可用，回退本地语义与关键词: provider_id=%s",
+                "Embedding Provider 不可用，回退本地语义与关键词: provider_id=%s",
                 configured,
             )
             return None, configured
@@ -5418,7 +5541,7 @@ class LlmToolActionsMixin:
                 payload = await wait_result(get_embeddings(cleaned))
             except Exception as exc:
                 logger.debug(
-                    "[PrivateCompanion] 批量表情向量请求失败，回退逐条生成: error_type=%s",
+                    "批量表情向量请求失败，回退逐条生成: error_type=%s",
                     type(exc).__name__,
                 )
                 return await asyncio.gather(
@@ -5434,7 +5557,7 @@ class LlmToolActionsMixin:
                     payload = await wait_result(get_batch(cleaned))
                 except Exception as exc:
                     logger.debug(
-                        "[PrivateCompanion] 批量表情向量请求失败，回退逐条生成: error_type=%s",
+                        "批量表情向量请求失败，回退逐条生成: error_type=%s",
                         type(exc).__name__,
                     )
                     return await asyncio.gather(
@@ -5442,7 +5565,7 @@ class LlmToolActionsMixin:
                     )
             except Exception as exc:
                 logger.debug(
-                    "[PrivateCompanion] 批量表情向量请求失败，回退逐条生成: error_type=%s",
+                    "批量表情向量请求失败，回退逐条生成: error_type=%s",
                     type(exc).__name__,
                 )
                 return await asyncio.gather(
@@ -5479,13 +5602,13 @@ class LlmToolActionsMixin:
                 try:
                     vector = await self._reaction_embedding_vector(provider, library.embedding_text(item))
                 except Exception as exc:
-                    logger.debug("[PrivateCompanion] 表情向量补齐失败: provider=%s error_type=%s", provider_id, type(exc).__name__)
+                    logger.debug("表情向量补齐失败: provider=%s error_type=%s", provider_id, type(exc).__name__)
                     continue
                 if vector:
                     updates.append({"id": item.get("id"), "text_hash": text_hash, "vector": vector})
             if updates:
                 await asyncio.to_thread(library.upsert_embeddings, provider_id, updates)
-                logger.info("[PrivateCompanion] 已补齐表情语义向量: provider=%s count=%s", provider_id, len(updates))
+                logger.info("已补齐表情语义向量: provider=%s count=%s", provider_id, len(updates))
         finally:
             inflight = getattr(self, "_reaction_embedding_backfill_inflight", set())
             inflight.discard(provider_id)
@@ -6701,6 +6824,31 @@ class LlmToolActionsMixin:
         send_image = bool_arg(send, True)
         meme_filter = bool_arg(meme_only, True)
         visible_caption = self._sanitize_photo_tool_caption(caption, limit=500)
+        if send_image and bool(
+            getattr(event, "_private_companion_photo_tool_delivery_reserved", False)
+            or getattr(event, "_private_companion_photo_tool_sent", False)
+        ):
+            already_sent = bool(
+                getattr(event, "_private_companion_photo_tool_sent", False)
+            )
+            return json.dumps(
+                {
+                    "status": "already_sent" if already_sent else "delivery_uncertain",
+                    "success": already_sent,
+                    "found": False,
+                    "sent": already_sent,
+                    "delivery_uncertain": not already_sent,
+                    "message": (
+                        "本轮已经发送过图片，不再重复检索或发送。"
+                        if already_sent
+                        else "本轮已有图片发送回执未确认，不再重复检索或发送。"
+                    ),
+                    "must_not_claim_sent": not already_sent,
+                    "same_turn_retry_allowed": False,
+                    "final_response_instruction": "不要重复图片或正文。",
+                },
+                ensure_ascii=False,
+            )
         if send_image and not visible_caption:
             return json.dumps(
                 {
@@ -6810,7 +6958,7 @@ class LlmToolActionsMixin:
                     )
             except Exception as exc:
                 logger.debug(
-                    "[PrivateCompanion] 表情查询向量生成失败，回退关键词: provider=%s error_type=%s",
+                    "表情查询向量生成失败，回退关键词: provider=%s error_type=%s",
                     embedding_provider_id or "<auto>",
                     type(exc).__name__,
                 )
@@ -6873,7 +7021,7 @@ class LlmToolActionsMixin:
             except Exception as exc:
                 lookup_error_type = type(exc).__name__
                 logger.warning(
-                    "[PrivateCompanion] 自有表情包素材库检索失败: error_type=%s",
+                    "自有表情包素材库检索失败: error_type=%s",
                     lookup_error_type,
                 )
                 lookup = {
@@ -6993,16 +7141,14 @@ class LlmToolActionsMixin:
                 }
             sent = bool(delivery.get("sent"))
             delivery_partial = bool(delivery.get("partial"))
-            if sent:
-                try:
-                    setattr(event, "_private_companion_photo_tool_sent", True)
-                    setattr(
-                        event,
-                        "_private_companion_photo_tool_sent_caption",
-                        "" if delivery_partial else visible_caption,
-                    )
-                except Exception:
-                    pass
+            try:
+                self._record_photo_tool_delivery_state(
+                    event,
+                    delivery,
+                    visible_caption,
+                )
+            except Exception:
+                pass
 
         tags = [
             _single_line(item, 60)
@@ -7146,16 +7292,18 @@ class LlmToolActionsMixin:
             "lookup_latency_ms": lookup_latency_ms,
             "must_not_claim_sent": not sent,
             "final_response_instruction": (
-                f"完整正文 caption 与图片已一并发送。最终回复不要留空，只输出 {PHOTO_TOOL_SILENT_SENTINEL}。"
+                "完整正文 caption 发送回执未确认。不要重复正文或图片，也不要断言它们已成功或失败。"
+                if caption_uncertain
+                else f"完整正文 caption 与图片已一并发送。最终回复不要留空，只输出 {PHOTO_TOOL_SILENT_SENTINEL}。"
                 if sent and not delivery_partial
-                else "图片已发送，但完整正文 caption 发送回执未确认。不要重复正文，也不要断言正文已成功或失败。"
-                if sent and caption_uncertain
                 else "图片已发送，但完整正文 caption 未成功送达。最终回复请输出原完整正文，不要声称正文已随图片发送。"
                 if sent
                 else "完整正文 caption 已发送，但图片发送回执未确认。不要重复正文，不要断言图片成功或失败，也不要再次发送。"
                 if delivery_partial and delivery_uncertain
                 else "完整正文 caption 已发送，但图片未送达。不要重复正文，也不要声称图片已发送。"
                 if delivery_partial
+                else "图片发送回执未确认。不要重复图片或完整正文，也不要断言发送成功或失败。"
+                if delivery_uncertain
                 else ""
             ),
         }
@@ -8157,7 +8305,7 @@ class LlmToolActionsMixin:
         forbidden_message = "只有配置的主要用户可以查询 Bot 与其他人的互动。" if owner_only else "只有配置的主要用户或 AstrBot 全局管理员可以查询 Bot 与其他人的互动。"
         if not is_private or not allowed:
             logger.info(
-                "[PrivateCompanion] 跨用户互动查询权限未通过: sender=%s owner=%s admin=%s owner_only=%s umo=%s",
+                "跨用户互动查询权限未通过: sender=%s owner=%s admin=%s owner_only=%s umo=%s",
                 requester_id or "-",
                 owner_allowed,
                 admin_allowed,
@@ -8312,7 +8460,7 @@ class LlmToolActionsMixin:
         allowed = owner_allowed or admin_allowed
         if not allowed:
             logger.info(
-                "[PrivateCompanion] 关系网查询权限未通过: private=%s sender=%s owner=%s admin=%s umo=%s",
+                "关系网查询权限未通过: private=%s sender=%s owner=%s admin=%s umo=%s",
                 is_private,
                 requester_id or "-",
                 owner_allowed,
@@ -8375,10 +8523,10 @@ class LlmToolActionsMixin:
                     existing_ids.add(uid)
 
         if not matches:
-            logger.info("[PrivateCompanion] 关系网查询未命中: keyword=%s", keyword)
+            logger.info("关系网查询未命中: keyword=%s", keyword)
             return json.dumps({"status": "not_found", "keyword": keyword, "message": "关系网里没有确认匹配对象"}, ensure_ascii=False)
         status = "success" if len(matches) == 1 else "ambiguous"
-        logger.info("[PrivateCompanion] 关系网查询命中: keyword=%s count=%s", keyword, len(matches))
+        logger.info("关系网查询命中: keyword=%s count=%s", keyword, len(matches))
         return json.dumps(
             {
                 "status": status,
@@ -8502,6 +8650,28 @@ class LlmToolActionsMixin:
             add_umo(f"{prefix}:{message_type}:{target}")
         return candidates
 
+    @staticmethod
+    def _atrelay_media_send_error_is_ambiguous(error: BaseException) -> bool:
+        if isinstance(error, (asyncio.TimeoutError, TimeoutError, ConnectionError)):
+            return True
+        detail = _single_line(error, 240).casefold()
+        return any(
+            token in detail
+            for token in (
+                "timeout",
+                "timed out",
+                "acknowledgement",
+                "connection reset",
+                "connection closed",
+                "connection lost",
+                "disconnected",
+                "eof",
+                "回执超时",
+                "连接中断",
+                "连接断开",
+            )
+        )
+
     async def _send_atrelay_chain_to_target(
         self,
         event: AstrMessageEvent,
@@ -8509,8 +8679,13 @@ class LlmToolActionsMixin:
         message_type: str,
         target_id: str,
         chain: list[Any],
-    ) -> tuple[bool, str, str]:
+    ) -> tuple[bool, Any, str]:
         errors: list[str] = []
+        media_delivery = any(
+            type(component).__name__.casefold()
+            in {"image", "file", "video", "record", "audio"}
+            for component in chain
+        )
         candidates = self._atrelay_target_umo_candidates(event, message_type, target_id)
         if not candidates:
             return False, "没有可用目标会话", ""
@@ -8525,18 +8700,32 @@ class LlmToolActionsMixin:
                         session_id=str(getattr(session, "session_id", "") or ""),
                     )
                     await platform.send_by_session(session_obj, MessageChain(chain))
-                    logger.info("[PrivateCompanion] 转述已通过精确平台发送: umo=%s", _single_line(umo, 160))
+                    logger.info("转述已通过精确平台发送: umo=%s", _single_line(umo, 160))
                     return True, "", umo
                 except Exception as exc:
-                    errors.append(f"{umo}: 精确发送失败 {self._format_send_exception(exc)}")
+                    formatted_error = self._format_send_exception(exc)
+                    errors.append(f"{umo}: 精确发送失败 {formatted_error}")
+                    if media_delivery and self._atrelay_media_send_error_is_ambiguous(exc):
+                        return False, {
+                            "message": formatted_error,
+                            "uncertain": True,
+                            "route": "precise_platform",
+                        }, umo
                 try:
                     result = await self.context.send_message(umo, MessageChain(chain))
                     if result is not False:
-                        logger.info("[PrivateCompanion] 转述已通过 AstrBot 核心发送: umo=%s", _single_line(umo, 160))
+                        logger.info("转述已通过 AstrBot 核心发送: umo=%s", _single_line(umo, 160))
                         return True, "", umo
                     errors.append(f"{umo}: 核心发送返回 False")
                 except Exception as exc:
-                    errors.append(f"{umo}: 核心发送失败 {self._format_send_exception(exc)}")
+                    formatted_error = self._format_send_exception(exc)
+                    errors.append(f"{umo}: 核心发送失败 {formatted_error}")
+                    if media_delivery and self._atrelay_media_send_error_is_ambiguous(exc):
+                        return False, {
+                            "message": formatted_error,
+                            "uncertain": True,
+                            "route": "astrbot_core",
+                        }, umo
             elif session:
                 errors.append(f"{umo}: 未找到匹配平台，跳过 AstrBot 核心发送")
             else:
@@ -8545,10 +8734,24 @@ class LlmToolActionsMixin:
                 direct_ok, direct_error = await self._send_chain_components_via_onebot_direct(umo, session, chain)
             except Exception as exc:
                 direct_ok, direct_error = False, self._format_send_exception(exc)
+                if media_delivery and self._atrelay_media_send_error_is_ambiguous(exc):
+                    return False, {
+                        "message": direct_error,
+                        "uncertain": True,
+                        "route": "onebot_direct",
+                    }, umo
             if direct_ok:
                 return True, "", umo
             if direct_error:
                 errors.append(f"{umo}: OneBot 兜底失败 {direct_error}")
+                if media_delivery and self._atrelay_media_send_error_is_ambiguous(
+                    RuntimeError(str(direct_error))
+                ):
+                    return False, {
+                        "message": direct_error,
+                        "uncertain": True,
+                        "route": "onebot_direct",
+                    }, umo
         return False, "；".join(errors[-5:]) or "所有发送链路都失败", candidates[0]
 
     async def _pc_relay_message_impl(self, event: AstrMessageEvent, **kwargs) -> str:
@@ -8856,7 +9059,7 @@ class LlmToolActionsMixin:
         )
         if not ok:
             logger.warning(
-                "[PrivateCompanion] 跨群转述发送失败: group=%s at=%s error=%s",
+                "跨群转述发送失败: group=%s at=%s error=%s",
                 target_group,
                 at_qq or at_user or "-",
                 _single_line(error, 240),
@@ -8865,7 +9068,7 @@ class LlmToolActionsMixin:
         self._note_atrelay_send("group", target_group, text, at_qq or at_user, event=event)
         self._save_data_sync(sections={"recent_atrelay_contexts", "atrelay_send_log"})
         logger.info(
-            "[PrivateCompanion] 跨群转述发送完成: group=%s at=%s umo=%s",
+            "跨群转述发送完成: group=%s at=%s umo=%s",
             target_group,
             at_qq or at_user or "-",
             _single_line(used_umo, 160),
@@ -8920,7 +9123,7 @@ class LlmToolActionsMixin:
         )
         if not ok:
             logger.warning(
-                "[PrivateCompanion] 私聊转述发送失败: user=%s error=%s",
+                "私聊转述发送失败: user=%s error=%s",
                 target_user,
                 _single_line(error, 240),
             )
@@ -8937,7 +9140,7 @@ class LlmToolActionsMixin:
             )
         self._save_data_sync(sections={"pending_atrelay_receipts", "recent_atrelay_contexts", "atrelay_send_log"})
         logger.info(
-            "[PrivateCompanion] 私聊转述发送完成: user=%s umo=%s",
+            "私聊转述发送完成: user=%s umo=%s",
             target_user,
             _single_line(used_umo, 160),
         )

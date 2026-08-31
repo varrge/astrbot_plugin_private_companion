@@ -30,6 +30,7 @@ class _ResponseHarness(TtsToolSanitizerMixin):
     enabled = True
     normalize_tts_enhancement_response = PrivateCompanionPlugin.normalize_tts_enhancement_response
     _photo_tool_followup_is_redundant = staticmethod(LlmToolActionsMixin._photo_tool_followup_is_redundant)
+    _sanitize_photo_tool_caption = LlmToolActionsMixin._sanitize_photo_tool_caption
     _photo_tool_followup_chain_has_visible_content = staticmethod(
         PrivateCompanionPlugin._photo_tool_followup_chain_has_visible_content
     )
@@ -209,6 +210,118 @@ class TtsToolFullScopeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.completion_text, "")
         self.assertIsNone(resp.result_chain)
         self.assertFalse(hasattr(event, "_private_companion_reaction_expression_intent"))
+
+    async def test_photo_delivery_allows_exact_missing_caption_once(self):
+        harness = _ResponseHarness()
+
+        class Event:
+            unified_msg_origin = "default:FriendMessage:10001"
+            _private_companion_photo_tool_sent = True
+            _private_companion_photo_tool_delivery_reserved = True
+            _private_companion_photo_tool_caption_recovery = "今天在窗边拍的。"
+
+            def __init__(self):
+                self.result = None
+                self.stopped = False
+
+            def get_result(self):
+                return self.result
+
+            def set_result(self, result):
+                self.result = result
+
+            def stop_event(self):
+                self.stopped = True
+
+        event = Event()
+        resp = LLMResponse(
+            role="assistant",
+            completion_text="今天在窗边拍的。",
+            tools_call_name=[],
+            tools_call_args=[],
+        )
+
+        await harness.normalize_tts_enhancement_response(event, resp)
+        event.result = SimpleNamespace(chain=[Plain(resp.completion_text)])
+        await harness.suppress_empty_photo_tool_followup_before_send(event)
+
+        self.assertEqual("今天在窗边拍的。", resp.completion_text)
+        self.assertFalse(event.stopped)
+        self.assertFalse(
+            hasattr(event, "_private_companion_photo_tool_caption_recovery_approved")
+        )
+
+        event.result = SimpleNamespace(chain=[Plain("今天在窗边拍的。")])
+        await harness.suppress_empty_photo_tool_followup_before_send(event)
+        self.assertTrue(event.stopped)
+        self.assertEqual([], event.result.chain)
+
+    async def test_photo_delivery_allows_exact_tts_wrapped_missing_caption(self):
+        harness = _ResponseHarness()
+        event = SimpleNamespace(
+            unified_msg_origin="default:FriendMessage:10001",
+            _private_companion_photo_tool_sent=True,
+            _private_companion_photo_tool_delivery_reserved=True,
+            _private_companion_photo_tool_caption_recovery="今天在窗边拍的。",
+        )
+        resp = LLMResponse(
+            role="assistant",
+            completion_text='<pc_tts emotion="happy">今天在窗边拍的。</pc_tts>',
+            tools_call_name=[],
+            tools_call_args=[],
+        )
+
+        await harness.normalize_tts_enhancement_response(event, resp)
+
+        self.assertEqual("今天在窗边拍的。", resp.completion_text)
+        self.assertEqual(
+            "今天在窗边拍的。",
+            event._private_companion_photo_tool_caption_recovery_approved,
+        )
+
+    async def test_photo_delivery_rejects_tts_wrapped_caption_with_extra_text(self):
+        harness = _ResponseHarness()
+        event = SimpleNamespace(
+            unified_msg_origin="default:FriendMessage:10001",
+            _private_companion_photo_tool_sent=True,
+            _private_companion_photo_tool_delivery_reserved=True,
+            _private_companion_photo_tool_caption_recovery="今天在窗边拍的。",
+        )
+        resp = LLMResponse(
+            role="assistant",
+            completion_text="<pc_tts>今天在窗边拍的。</pc_tts>图片发好啦。",
+            tools_call_name=[],
+            tools_call_args=[],
+        )
+
+        await harness.normalize_tts_enhancement_response(event, resp)
+
+        self.assertEqual("", resp.completion_text)
+        self.assertFalse(
+            hasattr(event, "_private_companion_photo_tool_caption_recovery_approved")
+        )
+
+    async def test_photo_delivery_rejects_caption_recovery_with_extra_text(self):
+        harness = _ResponseHarness()
+        event = SimpleNamespace(
+            unified_msg_origin="default:FriendMessage:10001",
+            _private_companion_photo_tool_sent=True,
+            _private_companion_photo_tool_delivery_reserved=True,
+            _private_companion_photo_tool_caption_recovery="今天在窗边拍的。",
+        )
+        resp = LLMResponse(
+            role="assistant",
+            completion_text="图片发好啦，今天在窗边拍的。",
+            tools_call_name=[],
+            tools_call_args=[],
+        )
+
+        await harness.normalize_tts_enhancement_response(event, resp)
+
+        self.assertEqual("", resp.completion_text)
+        self.assertFalse(
+            hasattr(event, "_private_companion_photo_tool_caption_recovery_approved")
+        )
 
     async def test_real_photo_marker_skips_reaction_attachment(self):
         harness = _ResponseHarness()

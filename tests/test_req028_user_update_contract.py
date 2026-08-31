@@ -229,8 +229,7 @@ class _Plugin:
     def _dirty_persona_ids() -> set[str]:
         return set()
 
-    def _save_data_sync(self, *, sections: set[str] | None = None) -> None:
-        del sections
+    def _save_data_sync(self, **_kwargs) -> None:
         self.saved += 1
         self.sequence.append("save")
 
@@ -508,7 +507,7 @@ class Req028UserUpdateContractTests(unittest.TestCase):
         self.assertTrue(user["contact_preference"]["active"])
         self.assertEqual({"mode": "backoff", "mood_score": -99}, user["relationship_state"])
 
-    def test_explicit_reengagement_clears_contact_boundary_and_owner_may_be_close(self) -> None:
+    def test_explicit_reengagement_clears_boundary_and_recovers_gradually(self) -> None:
         user = {
             "relationship_role": "owner",
             "relationship_mode": "owner_exclusive",
@@ -522,7 +521,7 @@ class Req028UserUpdateContractTests(unittest.TestCase):
         )
         settled = host.plugin.data["users"]["10001"]
         self.assertFalse(settled["contact_preference"]["active"])
-        self.assertEqual("close", settled["current_interaction"]["expression_band"])
+        self.assertEqual("lively", settled["current_interaction"]["expression_band"])
 
     def test_manual_interaction_override_is_not_replaced_by_automatic_event(self) -> None:
         user = {

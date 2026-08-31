@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import unittest
 import json
+import re
 from types import SimpleNamespace
 from typing import Any
 
@@ -209,6 +210,28 @@ class _PagePlugin(_PlatformHarness):
     @staticmethod
     def _private_user_has_private_footprint(_user_id: str, user: dict[str, Any]) -> bool:
         return bool(user.get("last_inbound_umo") or user.get("enabled"))
+
+    @staticmethod
+    def _configured_target_ids() -> list[str]:
+        return []
+
+    @staticmethod
+    def _parse_message_session(umo: str):
+        match = re.fullmatch(
+            r"(default|测试官方实例):(FriendMessage|GroupMessage):([^:]+)",
+            str(umo or ""),
+        )
+        if not match:
+            return None
+        return SimpleNamespace(
+            platform_id=match.group(1),
+            message_type=match.group(2),
+            session_id=match.group(3),
+        )
+
+    @staticmethod
+    def _get_platform_for_session(session):
+        return object() if getattr(session, "platform_id", "") in {"default", "测试官方实例"} else None
 
 
 class _OfficialQzoneHarness(PlatformCompatibilityMixin, QzoneMixin, LlmToolActionsMixin):
@@ -512,6 +535,67 @@ class QqOfficialPlatformAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("group", summary["directory_scope"])
         self.assertTrue(summary["observation_only"])
 
+    def test_administrator_provenance_promotes_group_observation_to_private_directory(self) -> None:
+        page = PrivateCompanionPageApi(_PagePlugin())
+        profiles = (
+            {
+                "unified_profile_capabilities": {
+                    "grant_source": "administrator",
+                },
+            },
+            {
+                "unified_profile_capability_audit": [
+                    {
+                        "actor_id": "page_administrator",
+                        "reason_code": "page_administrator_update",
+                        "changed": {
+                            "portrait_mode": {
+                                "from": "disabled",
+                                "to": "follow_global",
+                            }
+                        },
+                    }
+                ],
+            },
+        )
+
+        for provenance in profiles:
+            with self.subTest(provenance=provenance):
+                summary = page._user_summary(
+                    "10001",
+                    {
+                        "profile_origin": "group_observation",
+                        "observation_only": True,
+                        **provenance,
+                    },
+                )
+
+                self.assertEqual("private", summary["directory_scope"])
+                self.assertFalse(summary["observation_only"])
+
+    def test_untrusted_administrator_like_provenance_does_not_promote_group_observation(self) -> None:
+        page = PrivateCompanionPageApi(_PagePlugin())
+        summary = page._user_summary(
+            "10001",
+            {
+                "profile_origin": "group_observation",
+                "observation_only": True,
+                "unified_profile_capabilities": {
+                    "grant_source": "untrusted_administrator_claim",
+                },
+                "unified_profile_capability_audit": [
+                    {
+                        "actor_id": "untrusted_administrator",
+                        "reason_code": "page_administrator_update",
+                        "changed": {"portrait_mode": {"from": "", "to": "use_existing"}},
+                    }
+                ],
+            },
+        )
+
+        self.assertEqual("group", summary["directory_scope"])
+        self.assertTrue(summary["observation_only"])
+
     def test_malformed_private_route_does_not_promote_group_observation(self) -> None:
         page = PrivateCompanionPageApi(_PagePlugin())
 
@@ -521,6 +605,60 @@ class QqOfficialPlatformAdapterTests(unittest.IsolatedAsyncioTestCase):
                 "profile_origin": "group_observation",
                 "observation_only": True,
                 "last_inbound_umo": "broken-route-without-message-type",
+                "enabled": True,
+            },
+        )
+
+        self.assertEqual("group", summary["directory_scope"])
+        self.assertTrue(summary["observation_only"])
+
+    def test_unrecognized_private_route_does_not_promote_group_observation(self) -> None:
+        page = PrivateCompanionPageApi(_PagePlugin())
+
+        for route in (":FriendMessage:10001", "garbage:FriendMessage:10001"):
+            with self.subTest(route=route):
+                summary = page._user_summary(
+                    "10001",
+                    {
+                        "profile_origin": "group_observation",
+                        "observation_only": True,
+                        "last_inbound_umo": route,
+                        "enabled": True,
+                    },
+                )
+
+                self.assertEqual("group", summary["directory_scope"])
+                self.assertTrue(summary["observation_only"])
+
+    def test_private_route_must_match_stored_adapter_scope(self) -> None:
+        page = PrivateCompanionPageApi(_PagePlugin())
+
+        summary = page._user_summary(
+            "10001",
+            {
+                "profile_origin": "group_observation",
+                "observation_only": True,
+                "identity_adapter_instance_id": "other-instance",
+                "last_inbound_umo": "default:FriendMessage:10001",
+                "enabled": True,
+            },
+        )
+
+        self.assertEqual("group", summary["directory_scope"])
+        self.assertTrue(summary["observation_only"])
+
+    def test_group_profile_and_activity_do_not_promote_group_observation(self) -> None:
+        page = PrivateCompanionPageApi(_PagePlugin())
+
+        summary = page._user_summary(
+            "10001",
+            {
+                "profile_origin": "group_observation",
+                "observation_only": True,
+                "nickname": "群昵称",
+                "style": "群聊观察风格",
+                "last_seen": 1_700_000_000,
+                "last_user_message": "仅来自群聊",
                 "enabled": True,
             },
         )
