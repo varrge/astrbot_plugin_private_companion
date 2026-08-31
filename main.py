@@ -66,7 +66,6 @@ from astrbot.core.platform.platform import PlatformStatus
 from astrbot.core.platform.platform_metadata import PlatformMetadata
 from astrbot.core.star.star_handler import EventType, star_handlers_registry
 from astrbot.core.provider.entities import LLMResponse
-from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
 try:
     import chinese_calendar as calendar_cn
@@ -320,8 +319,12 @@ from .segmented_message import (
     component_order_from_owner,
     component_strategies_from_owner,
     flatten_component_chunks,
+    has_fenced_llm_segment_marker,
+    LLM_SEGMENT_MARKER,
     normalize_component_strategy,
     plan_component_chunks,
+    split_llm_controlled_text,
+    strip_llm_segment_marker_lines,
 )
 from .token_budget import TokenBudgetMixin
 from .balance_awareness import BalanceAwarenessMixin
@@ -5239,22 +5242,39 @@ class PrivateCompanionPlugin(
         }
 
     def _sqlite_wal_candidate_paths(self) -> list[Path]:
-        data_root = Path(get_astrbot_data_path())
-        candidates = [
-            data_root / "data_v4.db",
-            data_root / "plugin_data" / "astrbot_plugin_livingmemory" / "conversations.db",
-            data_root / "plugin_data" / "astrbot_plugin_livingmemory" / "livingmemory.db",
-            data_root / "plugin_data" / "astrbot_plugin_livingmemory" / "livingmemory_graph_documents.db",
-            data_root / "knowledge_base" / "kb.db",
-        ]
-        effective_store = Path(
-            str(getattr(self, "storage_sqlite_effective_path", "") or "")
-        )
-        if effective_store:
-            candidates.append(effective_store)
-        profiles_dir = Path(str(getattr(self, "_persona_profiles_dir", "") or ""))
-        if profiles_dir.is_dir():
+        # AstrBot 4.27.x configures its own database and knowledge-base engines.
+        # A plugin must not change PRAGMAs for those shared connections: doing so
+        # races the async pool and the 4.27.4 synchronous preference reader.
+        candidates: list[Path] = []
+        effective_store_text = str(
+            getattr(self, "storage_sqlite_effective_path", "") or ""
+        ).strip()
+        if effective_store_text:
+            candidates.append(Path(effective_store_text))
+        profiles_dir_text = str(getattr(self, "_persona_profiles_dir", "") or "").strip()
+        profiles_dir = Path(profiles_dir_text) if profiles_dir_text else None
+        if profiles_dir is not None and profiles_dir.is_dir():
             candidates.extend(sorted(profiles_dir.glob("*.db")))
+        data_dir_text = str(getattr(self, "data_dir", "") or "").strip()
+        protected: set[str] = set()
+        if data_dir_text:
+            data_root = Path(data_dir_text).resolve().parent.parent
+            protected.update(
+                {
+                    str((data_root / "data_v4.db").resolve()),
+                    str((data_root / "knowledge_base" / "kb.db").resolve()),
+                }
+            )
+            plugin_data = data_root / "plugin_data"
+            if plugin_data.is_dir():
+                protected.update(
+                    str(path.resolve())
+                    for path in plugin_data.glob("astrbot_plugin_*/**/*.db")
+                    if path.is_file()
+                    and not str(path.resolve()).startswith(
+                        str(Path(data_dir_text).resolve()) + "\\"
+                    )
+                )
         seen: set[str] = set()
         paths: list[Path] = []
         for path in candidates:
@@ -5262,7 +5282,7 @@ class PrivateCompanionPlugin(
                 resolved = str(path.resolve())
             except Exception:
                 resolved = str(path)
-            if resolved in seen or not path.exists() or not path.is_file():
+            if resolved in seen or resolved in protected or not path.exists() or not path.is_file():
                 continue
             seen.add(resolved)
             paths.append(path)
@@ -5281,95 +5301,6 @@ class PrivateCompanionPlugin(
         finally:
             conn.close()
 
-    def _apply_sqlite_pragmas_to_dbapi_connection(self, dbapi_connection: Any) -> None:
-        try:
-            cursor = dbapi_connection.cursor()
-            try:
-                cursor.execute("PRAGMA busy_timeout=15000")
-                cursor.execute("PRAGMA journal_mode=WAL")
-                cursor.execute("PRAGMA synchronous=NORMAL")
-                cursor.execute("PRAGMA wal_autocheckpoint=1000")
-            finally:
-                cursor.close()
-        except Exception:
-            try:
-                dbapi_connection.execute("PRAGMA busy_timeout=15000")
-                dbapi_connection.execute("PRAGMA journal_mode=WAL")
-                dbapi_connection.execute("PRAGMA synchronous=NORMAL")
-                dbapi_connection.execute("PRAGMA wal_autocheckpoint=1000")
-            except Exception:
-                pass
-
-    def _iter_possible_sqlalchemy_engines(self) -> list[Any]:
-        roots = [
-            getattr(self, "context", None),
-            getattr(getattr(self, "context", None), "conversation_manager", None),
-        ]
-        engines: list[Any] = []
-        seen_objects: set[int] = set()
-
-        def _visit(obj: Any, depth: int = 0) -> None:
-            if obj is None or depth > 3:
-                return
-            obj_id = id(obj)
-            if obj_id in seen_objects:
-                return
-            seen_objects.add(obj_id)
-            cls_name = obj.__class__.__name__.lower()
-            module_name = str(getattr(obj.__class__, "__module__", "")).lower()
-            if "sqlalchemy" in module_name and "engine" in cls_name:
-                engines.append(obj)
-            for attr in (
-                "engine", "_engine", "async_engine", "_async_engine", "sync_engine",
-                "db", "_db", "store", "_store", "session_maker", "_session_maker",
-                "conversation_manager",
-            ):
-                try:
-                    child = getattr(obj, attr, None)
-                except Exception:
-                    continue
-                if child is not None and child is not obj:
-                    _visit(child, depth + 1)
-
-        for root in roots:
-            _visit(root)
-        unique: list[Any] = []
-        seen_engines: set[int] = set()
-        for engine in engines:
-            target = getattr(engine, "sync_engine", engine)
-            if id(target) in seen_engines:
-                continue
-            seen_engines.add(id(target))
-            unique.append(target)
-        return unique
-
-    def _install_sqlite_wal_engine_hooks(self) -> int:
-        try:
-            from sqlalchemy import event as sqlalchemy_event
-        except Exception:
-            return 0
-        installed = 0
-        for engine in self._iter_possible_sqlalchemy_engines():
-            if bool(getattr(engine, "_private_companion_sqlite_wal_hooked", False)):
-                continue
-            try:
-                url = str(getattr(engine, "url", "") or "").lower()
-                if url and "sqlite" not in url:
-                    continue
-            except Exception:
-                pass
-
-            def _on_connect(dbapi_connection, _connection_record, plugin_self=self):
-                plugin_self._apply_sqlite_pragmas_to_dbapi_connection(dbapi_connection)
-
-            try:
-                sqlalchemy_event.listen(engine, "connect", _on_connect)
-                setattr(engine, "_private_companion_sqlite_wal_hooked", True)
-                installed += 1
-            except Exception as exc:
-                logger.debug("[PrivateCompanion] SQLite WAL engine hook 安装失败: %s", _single_line(exc, 120))
-        return installed
-
     async def _apply_sqlite_wal_optimizations(self) -> None:
         applied: list[str] = []
         failed: list[str] = []
@@ -5379,12 +5310,10 @@ class PrivateCompanionPlugin(
                 applied.append(f"{path.name}:{mode or 'unknown'}")
             except Exception as exc:
                 failed.append(f"{path.name}:{_single_line(exc, 80)}")
-        hooks = self._install_sqlite_wal_engine_hooks()
-        if applied or hooks:
+        if applied:
             logger.info(
-                "[PrivateCompanion] SQLite WAL 并发优化已应用: files=%s engine_hooks=%s",
-                "，".join(applied) or "无",
-                hooks,
+                "[PrivateCompanion] 插件自有 SQLite WAL 优化已应用: files=%s",
+                "，".join(applied),
             )
         if failed:
             logger.warning("[PrivateCompanion] SQLite WAL 并发优化部分失败: %s", "；".join(failed))
@@ -6876,6 +6805,8 @@ class PrivateCompanionPlugin(
     ) -> dict[str, Any]:
         """Take one short-lived private relationship view for background decisions."""
         if not isinstance(user, dict):
+            return user
+        if user.get("_req041_relationship_snapshot_resolved") is True:
             return user
         relationship_view = user
         router = getattr(self, "req041_relationship_read_router", None)
@@ -9418,6 +9349,10 @@ class PrivateCompanionPlugin(
             )
             if not bool(runtime_persona_setting(self, 'enable_tts_enhancement', False)):
                 cleaned = re.sub(r"</?t{2,}s\b[^>]*>", "", cleaned, flags=re.IGNORECASE).strip()
+            if bool(runtime_persona_setting(self, "enable_segmented_proactive_reply", False)) and bool(
+                runtime_persona_setting(self, "enable_llm_controlled_segmenting", False)
+            ):
+                cleaned = self._strip_llm_segment_marker_lines(cleaned)
             if cleaned != original:
                 changed = True
                 try:
@@ -9466,6 +9401,10 @@ class PrivateCompanionPlugin(
             )
             if not bool(runtime_persona_setting(self, 'enable_tts_enhancement', False)):
                 cleaned = re.sub(r"</?t{2,}s\b[^>]*>", "", cleaned, flags=re.IGNORECASE).strip()
+            if bool(runtime_persona_setting(self, "enable_segmented_proactive_reply", False)) and bool(
+                runtime_persona_setting(self, "enable_llm_controlled_segmenting", False)
+            ):
+                cleaned = self._strip_llm_segment_marker_lines(cleaned)
             if cleaned:
                 cleaned_chain.append(Plain(cleaned) if cleaned != original else component)
             if cleaned != original:
@@ -10440,10 +10379,17 @@ wakeup_type={_single_line(wakeup.get('type'), 40)} score={_single_line(wakeup.ge
             if changed:
                 event.set_result(self._build_result_from_chain(chunks[0]))
             return
-        logger.debug("[PrivateCompanion] 按插件规则分段 LLM 回复: %s -> %s 段", len(text), len(chunks))
-        logger.info(
-            "[PrivateCompanion] 按插件规则分段 LLM 回复: segments=%s first=%s full=%s",
+        llm_segment_count = max(0, _safe_int(getattr(event, "_private_companion_llm_segment_count", 0), 0, 0))
+        logger.debug(
+            "[PrivateCompanion] 按分段计划整理 LLM 回复: chars=%s segments=%s llm_segments=%s",
+            len(text),
             len(chunks),
+            llm_segment_count,
+        )
+        logger.info(
+            "[PrivateCompanion] 已按分段计划发送 LLM 回复: segments=%s llm_segments=%s first=%s full=%s",
+            len(chunks),
+            llm_segment_count,
             _single_line(self._segmented_chunk_log_text(chunks[0]), 120),
             _single_line(text, 420),
         )
@@ -10677,7 +10623,15 @@ wakeup_type={_single_line(wakeup.get('type'), 40)} score={_single_line(wakeup.ge
         )
         if not bool(runtime_persona_setting(self, 'enable_tts_enhancement', False)):
             cleaned = re.sub(r"</?t{2,}s\b[^>]*>", "", cleaned, flags=re.IGNORECASE).strip()
+        if bool(runtime_persona_setting(self, "enable_segmented_proactive_reply", False)) and bool(
+            runtime_persona_setting(self, "enable_llm_controlled_segmenting", False)
+        ):
+            cleaned = self._strip_llm_segment_marker_lines(cleaned)
         return cleaned
+
+    @staticmethod
+    def _strip_llm_segment_marker_lines(text: Any) -> str:
+        return strip_llm_segment_marker_lines(text)
 
     def _clean_segmented_reply_chunks(
         self,
@@ -10707,6 +10661,250 @@ wakeup_type={_single_line(wakeup.get('type'), 40)} score={_single_line(wakeup.ge
             )
         return cleaned_chunks
 
+    def _llm_controlled_segmenting_allowed(self, event: AstrMessageEvent | None = None) -> bool:
+        """Return whether the current conversation may use LLM boundaries."""
+        if not bool(runtime_persona_setting(self, "enable_segmented_proactive_reply", False)):
+            return False
+        if not bool(runtime_persona_setting(self, "enable_llm_controlled_segmenting", False)):
+            return False
+        scope = self._segmented_setting(
+            "scope",
+            event=event,
+            default="proactive_only",
+        )
+        external_proactive = bool(
+            event is not None
+            and (
+                bool(getattr(event, "private_companion_proactive_framework", False))
+                or bool(getattr(event, "_private_companion_external_proactive_source", ""))
+            )
+        )
+        if str(scope or "proactive_only").strip().lower() != "all_llm" and not external_proactive:
+            return False
+        try:
+            if event is not None and not bool(self._segmented_scope_allows_event(event)):
+                return False
+            if event is not None and not bool(self._segmented_platform_allows(event=event)):
+                return False
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _llm_controlled_segmenting_prompt() -> str:
+        """Compact instruction for the user-facing conversation model only."""
+        return (
+            "你可以使用标记将回复内容拆分成多个消息发送；"
+            "方便你进行表达、短句拆分发送，以及实现连续发送多句的效果；"
+            "日常对话、聊天 等需要短句输出的情景鼓励经常使用；"
+            "长文、教程、代码 等连续性较高的表述尽量少用分段。"
+            f"\n使用方法：需要分段时必须完整输出 {LLM_SEGMENT_MARKER}，并让它单独占一行，不能添加引号，也不能把它放进代码块。"
+            f"\n示例：第一段内容\n{LLM_SEGMENT_MARKER}\n第二段内容（仅在确有必要时使用）。"
+        )
+
+    @filter.on_llm_request(priority=-253000)
+    @_multi_persona_event_context
+    async def inject_llm_controlled_segmenting_instruction(
+        self,
+        event: AstrMessageEvent,
+        req: ProviderRequest,
+        *args,
+        **kwargs,
+    ) -> None:
+        """Tell only the main conversation model about the outbound marker."""
+        if self is None or req is None or not bool(getattr(self, "enabled", False)):
+            return
+        if not self._llm_controlled_segmenting_allowed(event):
+            return
+        marker = "<!-- private_companion_reply_segmentation_v1 -->"
+        if self._request_has_managed_prompt_marker(req, marker):
+            return
+        # CDATA keeps the fixed transport marker byte-for-byte visible while
+        # remaining valid XML. A normal XML text node would serialize '<' as
+        # entities, making exact-copy behavior less reliable for some models.
+        content = (
+            '<private_companion_context><section title="回复分段控制"><![CDATA['
+            + self._llm_controlled_segmenting_prompt()
+            + "]]></section></private_companion_context>"
+        )
+        placement = "prompt" if self._append_turn_prompt_fragment_by_position(
+            req,
+            marker,
+            content,
+            title="回复分段控制",
+            priority=90,
+            source="segmented_reply",
+            structured=True,
+        ) else "system_prompt"
+        if placement == "system_prompt":
+            self._materialize_conversation_system_block(
+                req,
+                key="reply.segmentation",
+                marker=marker,
+                content=content,
+                title="回复分段控制",
+                priority=90,
+                source="segmented_reply",
+                placement=PLACEMENT_DYNAMIC_SYSTEM,
+                structured=True,
+            )
+
+    def _split_llm_controlled_text_for_event(
+        self,
+        event: AstrMessageEvent | None,
+        text: str,
+        *,
+        umo: str = "",
+    ) -> list[str]:
+        """Apply explicit LLM boundaries and then spend the remaining rule budget."""
+        planned = PrivateCompanionPlugin._split_llm_controlled_text_buffers_for_event(
+            self,
+            event,
+            [text],
+            umo=umo,
+        )
+        return planned[0] if planned else []
+
+    def _split_llm_controlled_text_buffers_for_event(
+        self,
+        event: AstrMessageEvent | None,
+        texts: list[str],
+        *,
+        umo: str = "",
+    ) -> list[list[str]]:
+        """Plan LLM and plugin boundaries across every text buffer in a chain."""
+        normalized_buffers = [str(text or "").strip() for text in texts]
+        if not normalized_buffers:
+            return []
+        if not bool(runtime_persona_setting(self, "enable_segmented_proactive_reply", False)):
+            return [[text] if text else [] for text in normalized_buffers]
+        if not bool(runtime_persona_setting(self, "enable_llm_controlled_segmenting", False)):
+            return [
+                self._split_proactive_text(text, event=event, umo=umo) if text else []
+                for text in normalized_buffers
+            ]
+        plugin_rules_enabled = bool(
+            runtime_persona_setting(self, "enable_segmented_plugin_rules", True)
+        )
+
+        def apply_common_transforms(segment: str) -> str:
+            candidate = self._split_proactive_text(
+                segment,
+                event=event,
+                umo=umo,
+                force_common_transforms=True,
+                common_transforms_only=True,
+            )
+            return str(candidate[0] if candidate else "").strip()
+
+        parsed_buffers: list[list[str]] = []
+        controlled_buffers: list[bool] = []
+        for normalized in normalized_buffers:
+            segments, controlled = split_llm_controlled_text(normalized)
+            parsed_buffers.append(segments if controlled else ([normalized] if normalized else []))
+            controlled_buffers.append(controlled)
+
+        def split_uncontrolled_buffer(text: str) -> list[str]:
+            if not text:
+                return []
+            if has_fenced_llm_segment_marker(text):
+                transformed = apply_common_transforms(text)
+                return [transformed] if transformed else []
+            return self._split_proactive_text(text, event=event, umo=umo)
+
+        if not any(controlled_buffers):
+            if plugin_rules_enabled:
+                return [split_uncontrolled_buffer(text) for text in normalized_buffers]
+            return [
+                [transformed] if (transformed := apply_common_transforms(text)) else []
+                for text in normalized_buffers
+            ]
+
+        llm_count = sum(len(segments) for segments in parsed_buffers)
+        if event is not None:
+            setattr(event, "_private_companion_llm_segment_count", llm_count)
+        if not plugin_rules_enabled:
+            return [
+                [
+                    cleaned
+                    for segment in segments
+                    if (cleaned := apply_common_transforms(segment))
+                ]
+                for segments in parsed_buffers
+            ]
+
+        max_segments = max(
+            1,
+            _safe_int(
+                self._segmented_setting("max_segments", event=event, umo=umo, default=3),
+                3,
+                1,
+                8,
+            ),
+        )
+        if llm_count >= max_segments:
+            return [
+                [
+                    cleaned
+                    for segment in segments
+                    if (cleaned := apply_common_transforms(str(segment or "")))
+                ]
+                for segments in parsed_buffers
+            ]
+
+        result: list[list[list[str] | str]] = [list(segments) for segments in parsed_buffers]
+        rule_processed: set[tuple[int, int]] = set()
+        remaining = max_segments - llm_count
+        candidate_indices = sorted(
+            (
+                (buffer_index, segment_index)
+                for buffer_index, segments in enumerate(parsed_buffers)
+                for segment_index in range(len(segments))
+                if not has_fenced_llm_segment_marker(segments[segment_index])
+            ),
+            key=lambda position: (
+                -len(str(parsed_buffers[position[0]][position[1]])),
+                position[0],
+                position[1],
+            ),
+        )
+        for buffer_index, segment_index in candidate_indices:
+            if remaining <= 0:
+                break
+            candidate = self._split_proactive_text(
+                str(parsed_buffers[buffer_index][segment_index]),
+                event=event,
+                umo=umo,
+                max_segments_override=remaining + 1,
+            )
+            additions = max(0, len(candidate) - 1)
+            if additions <= 0 or additions > remaining:
+                continue
+            result[buffer_index][segment_index] = candidate
+            rule_processed.add((buffer_index, segment_index))
+            remaining -= additions
+
+        flattened_buffers: list[list[str]] = []
+        for buffer_index, segments in enumerate(result):
+            flattened: list[str] = []
+            for segment_index, item in enumerate(segments):
+                if isinstance(item, list):
+                    flattened.extend(
+                        str(part or "").strip()
+                        for part in item
+                        if str(part or "").strip()
+                    )
+                    continue
+                transformed = (
+                    str(item or "").strip()
+                    if (buffer_index, segment_index) in rule_processed
+                    else apply_common_transforms(str(item or ""))
+                )
+                if transformed:
+                    flattened.append(transformed)
+            flattened_buffers.append(flattened)
+        return flattened_buffers
+
     def _segment_llm_reply_chain(self, event: AstrMessageEvent, chain: list[Any]) -> tuple[list[list[Any]], bool, str]:
         working_chain = list(chain or [])
         reply_prefix = [comp for comp in working_chain if self._is_reply_component(comp)]
@@ -10725,16 +10923,58 @@ wakeup_type={_single_line(wakeup.get('type'), 40)} score={_single_line(wakeup.ge
             if reply is not None:
                 working_chain = [reply, *working_chain]
 
+        llm_controlled = bool(
+            runtime_persona_setting(self, "enable_llm_controlled_segmenting", False)
+        )
+        prepared_buffers: list[list[str]] = []
+        if llm_controlled:
+            raw_buffers: list[str] = []
+            plain_buffer: list[str] = []
+
+            def flush_plain_buffer() -> None:
+                if not plain_buffer:
+                    return
+                raw_text = "".join(plain_buffer).strip()
+                plain_buffer.clear()
+                if raw_text:
+                    raw_buffers.append(raw_text)
+
+            for component in working_chain:
+                if self._is_reply_component(component):
+                    continue
+                if isinstance(component, Plain):
+                    plain_buffer.append(str(getattr(component, "text", "") or ""))
+                    continue
+                flush_plain_buffer()
+            flush_plain_buffer()
+            prepared_buffers = self._split_llm_controlled_text_buffers_for_event(
+                event,
+                raw_buffers,
+            )
+        prepared_iter = iter(prepared_buffers)
+
+        def split_text_buffer(text: str) -> list[str]:
+            if llm_controlled:
+                try:
+                    return next(prepared_iter)
+                except StopIteration:
+                    return [str(text or "").strip()]
+            return self._split_proactive_text(text, event=event)
+
         chunks, changed, _split_changed, full_text = plan_component_chunks(
             working_chain,
             plain_type=Plain,
-            split_text=lambda text: self._split_proactive_text(text, event=event),
+            split_text=split_text_buffer,
             strategies=component_strategies_from_owner(self),
             component_order=component_order_from_owner(self),
             classify=component_kind,
         )
         if not full_text:
             return [], False, ""
+        if bool(runtime_persona_setting(self, "enable_segmented_proactive_reply", False)) and bool(
+            runtime_persona_setting(self, "enable_llm_controlled_segmenting", False)
+        ):
+            full_text = self._strip_llm_segment_marker_lines(full_text)
         if not changed:
             return [chain], False, full_text
         return self._clean_segmented_reply_chunks(event, chunks), True, full_text
@@ -12939,6 +13179,7 @@ wakeup_type={_single_line(wakeup.get('type'), 40)} score={_single_line(wakeup.ge
             "forward_message",
             "group_injection_guard",
             "reply_chain",
+            "reply_segmentation",
             "media_delivery_truth",
             "tool_protocol",
             "period_boundary",
@@ -13004,6 +13245,73 @@ wakeup_type={_single_line(wakeup.get('type'), 40)} score={_single_line(wakeup.ge
             return
         logger.info(
             "[PrivateCompanion] 已清理请求历史里的插件动态注入残留: session=%s contexts_changed=%s",
+            _single_line(getattr(event, "unified_msg_origin", ""), 120) or "unknown",
+            changed,
+        )
+
+    def _neutralize_stale_reaction_feedback_in_history(
+        self,
+        event: AstrMessageEvent,
+        req: ProviderRequest,
+    ) -> None:
+        """Remove leaked internal reaction tags from provider history.
+
+        Reaction-expression tags are transport metadata, not conversation text.
+        A failed/older response may leave them in ``req.contexts``; stripping
+        only those tags keeps the surrounding user feedback intact and avoids
+        teaching the model to emit the internal protocol on a later turn.
+        """
+        contexts = getattr(req, "contexts", None)
+        if not isinstance(contexts, list) or not contexts:
+            return
+        tag_pattern = re.compile(
+            r"(?:<|&lt;|\\<)\s*/?\s*pc[_-]?reaction[_-]?expression\b[^>]*?(?:>|&gt;|\\>)"
+            r".*?"
+            r"(?:<|&lt;|\\<)\s*/\s*pc[_-]?reaction[_-]?expression\s*(?:>|&gt;|\\>)",
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        changed = 0
+
+        def clean(value: Any) -> tuple[Any, bool]:
+            if isinstance(value, str):
+                updated = tag_pattern.sub("", value)
+                updated = re.sub(r"\n{3,}", "\n\n", updated).strip()
+                return updated, updated != value
+            if isinstance(value, dict):
+                updated = dict(value)
+                dirty = False
+                for key in ("content", "text", "value"):
+                    if key not in updated:
+                        continue
+                    cleaned, item_dirty = clean(updated.get(key))
+                    if item_dirty:
+                        updated[key] = cleaned
+                        dirty = True
+                return updated, dirty
+            if isinstance(value, list):
+                items: list[Any] = []
+                dirty = False
+                for item in value:
+                    cleaned, item_dirty = clean(item)
+                    items.append(cleaned)
+                    dirty = dirty or item_dirty
+                return items, dirty
+            return value, False
+
+        sanitized: list[Any] = []
+        for item in contexts:
+            cleaned, item_changed = clean(item)
+            sanitized.append(cleaned)
+            if item_changed:
+                changed += 1
+        if changed <= 0:
+            return
+        try:
+            req.contexts = sanitized
+        except Exception:
+            return
+        logger.info(
+            "[PrivateCompanion] 已清理请求历史里的残留反应协议标签: session=%s contexts_changed=%s",
             _single_line(getattr(event, "unified_msg_origin", ""), 120) or "unknown",
             changed,
         )
@@ -17299,6 +17607,8 @@ wakeup_type={_single_line(wakeup.get('type'), 40)} score={_single_line(wakeup.ge
         if bool(getattr(event, "is_private_chat", lambda: False)()):
             return
         if not bool(runtime_persona_setting(self, "intercept_astrbot_group_context", True)):
+            return
+        if not bool(runtime_persona_setting(self, "enable_group_history_injection", True)):
             return
         marker = "<!-- private_companion_group_context_v1 -->"
         if not self._request_has_managed_prompt_marker(req, marker):

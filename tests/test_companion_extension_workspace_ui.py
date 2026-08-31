@@ -61,6 +61,7 @@ def test_image_workspace_api_proxies_extension_status() -> None:
 
 def test_reality_workspace_exposes_mobile_gateway_without_owning_implementation() -> None:
     script = (PANEL_ROOTS[0] / "app.js").read_text(encoding="utf-8")
+    css = (PANEL_ROOTS[0] / "app.css").read_text(encoding="utf-8")
 
     assert 'data-reality-mobile-config' in script
     assert 'action: "save_global_config"' in script
@@ -95,6 +96,9 @@ def test_reality_workspace_exposes_mobile_gateway_without_owning_implementation(
     assert 'action_result' in script
     assert 'href="#reality-mobile-data"' in script
     assert 'href="#reality-home-health"' in script
+    assert "mihomeLogin.detail || (mihomeLogin.status === \"error\" ? mihomeAuth.last_login_error : \"\")" in script
+    assert "mihomeArc4Failure" in script
+    assert "pycryptodome==3.23.0" in script
     assert "syncRealityTouchOverviewState(result)" in script
     assert ".reality-global-toggle input:checked + .feature-toggle-visual" in css
     assert ".reality-global-toggle input:checked + .feature-toggle-visual::after" in css
@@ -108,3 +112,18 @@ def test_reality_feature_flag_uses_external_plugin_state() -> None:
     api._screen_companion_available = lambda: False
 
     assert api._feature_flags()["enable_experimental_bluetooth_wakeup"] is True
+
+
+def test_reality_mihome_snapshot_compatibility_normalizes_legacy_action_payload() -> None:
+    legacy = {
+        "mihome": {
+            "auth": {"logged_in": False},
+            "login": {"status": "starting"},
+        }
+    }
+    normalized = PrivateCompanionPageApi._normalize_reality_touch_snapshot(legacy)
+
+    assert normalized["mihome"]["available"] is True
+
+    unavailable = {"mihome": {"available": False, "auth": {}}}
+    assert PrivateCompanionPageApi._normalize_reality_touch_snapshot(unavailable)["mihome"]["available"] is False

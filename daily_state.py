@@ -10848,9 +10848,11 @@ class DailyStateMixin(DailyStateTickMixin):
                 try:
                     specific_getter = getattr(manager, "get_persona", None)
                     if callable(specific_getter):
-                        result = specific_getter(specific_id)
-                        if inspect.isawaitable(result):
-                            result = await asyncio.wait_for(result, timeout=2.0)
+                        result = await self._await_framework_db_query(
+                            f"persona:{specific_id}",
+                            lambda: specific_getter(specific_id),
+                            timeout=2.0,
+                        )
                         prompt = self._extract_default_persona_prompt(result)
                         if prompt:
                             return self._store_persona_prompt_for_scope(prompt, umo=umo, specific_id=specific_id)
@@ -10877,15 +10879,20 @@ class DailyStateMixin(DailyStateTickMixin):
             getter = getattr(manager, "get_default_persona_v3", None) if manager else None
             if not callable(getter):
                 return cached or self._get_default_persona_prompt(umo)
-            try:
-                result = getter(umo=umo)
-            except TypeError:
+            def _read_default_persona() -> Any:
                 try:
-                    result = getter(umo)
+                    return getter(umo=umo)
                 except TypeError:
-                    result = getter()
-            if inspect.isawaitable(result):
-                result = await asyncio.wait_for(result, timeout=2.0)
+                    try:
+                        return getter(umo)
+                    except TypeError:
+                        return getter()
+
+            result = await self._await_framework_db_query(
+                f"default_persona:{umo}",
+                _read_default_persona,
+                timeout=2.0,
+            )
             prompt = self._extract_default_persona_prompt(result)
             if prompt:
                 return self._store_persona_prompt_for_scope(prompt, umo=umo, specific_id="")
@@ -10903,6 +10910,39 @@ class DailyStateMixin(DailyStateTickMixin):
         except Exception as e:
             logger.warning(f"[PrivateCompanion] 读取 AstrBot 默认人格失败: {e}")
         return self._get_default_persona_prompt(umo)
+
+    async def _await_framework_db_query(
+        self,
+        key: str,
+        factory: Any,
+        *,
+        timeout: float,
+    ) -> Any:
+        """Bound a core DB read without cancelling its aiosqlite connection."""
+        tasks = getattr(self, "_framework_db_query_tasks", None)
+        if not isinstance(tasks, dict):
+            tasks = {}
+            self._framework_db_query_tasks = tasks
+        task = tasks.get(key)
+        if not isinstance(task, asyncio.Task) or task.done():
+            result = factory()
+            if not inspect.isawaitable(result):
+                return result
+            task = asyncio.create_task(result, name=f"private-companion-db:{key[:80]}")
+            tasks[key] = task
+
+            def _cleanup(done: asyncio.Task, *, query_key: str = key) -> None:
+                if tasks.get(query_key) is done:
+                    tasks.pop(query_key, None)
+                if done.cancelled():
+                    return
+                try:
+                    done.exception()
+                except Exception:
+                    pass
+
+            task.add_done_callback(_cleanup)
+        return await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
 
     def _schedule_default_persona_prompt_refresh(self, umo: str = "") -> None:
         specific_id = str(getattr(self, "_effective_plugin_persona_id", lambda: getattr(self, "plugin_specific_persona_id", ""))() or "").strip()
@@ -17504,10 +17544,19 @@ class DailyStateMixin(DailyStateTickMixin):
             evidence_kind = _single_line(selected.get("evidence_kind"), 48).lower()
             fact_eligibility = _single_line(selected.get("fact_eligibility"), 48).lower()
             status = _single_line(selected.get("status"), 32).lower()
-            if not policy_allows_current or not (
-                evidence_kind in {"interaction", "tool_action", "external_record"}
-                and fact_eligibility in {"current_observed", "history_observed", ""}
-                and status in {"active", "completed", "partially_completed", ""}
+            # 睡眠/休息段是 Bot 的内部状态模拟，不是需要外部执行证据的日程动作：
+            # 计划里的“睡觉”只表达“Bot 此刻该休息”的内部状态，不主张任何已发生
+            # 的外部事实。若不在此豁免，上游 C3 证据认证门槛会让普通计划项
+            # （evidence_kind/fact_eligibility 均为 none）在这里返回 None，
+            # 睡眠状态机（_refresh_sleep_runtime_state）拿不到当前睡眠项，
+            # 睡眠相位就会永远停在 awake。
+            if not self._is_sleepy_plan_item(selected) and (
+                not policy_allows_current
+                or not (
+                    evidence_kind in {"interaction", "tool_action", "external_record"}
+                    and fact_eligibility in {"current_observed", "history_observed", ""}
+                    and status in {"active", "completed", "partially_completed", ""}
+                )
             ):
                 runtime_getter = getattr(self, "_agenda_runtime_scene", None)
                 if callable(runtime_getter):
@@ -17554,9 +17603,9 @@ class DailyStateMixin(DailyStateTickMixin):
                     carried["mood"] = "重新睡着，安静"
                     carried["message_seed"] = "睡意重新接上了；再被唤起时会有一点断续的迷糊感。"
                 elif elapsed >= 45:
-                    carried["activity"] = "夜里还在睡着，前一晚的睡前片段已经过去，只剩休息延续。"
+                    carried["activity"] = "夜里还在睡着，睡意早已沉下去，睡眠正在安静延续。"
                     carried["mood"] = "睡着，安静"
-                    carried["message_seed"] = "还在睡着。如果这时候被叫醒，会有点迷糊；没人继续打扰就会睡回去。"
+                    carried["message_seed"] = "还在睡着。如果这时候被叫醒，会有点迷糊；没人继续打扰就会继续睡下去。"
                 else:
                     carried["activity"] = "刚从前一晚的睡前片段进入休息，正在慢慢安静下来。"
                     carried["mood"] = _single_line(selected.get("mood"), 40) or "安静"

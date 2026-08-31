@@ -374,10 +374,75 @@ class PrivateCompanionPageApi(
     }
     PERSONALITY_AUTO_TUNE_RECOVERY_STREAK = 3
     PERSONALITY_AUTO_TUNE_RECOVERY_MIN_SECONDS = 5 * 60
+    TROUBLESHOOTING_PROACTIVE_SUMMARY_CACHE_SECONDS = 20.0
 
     def __init__(self, plugin: Any) -> None:
         self.plugin = plugin
         self._schema_key_index_cache: dict[str, Any] | None = None
+        self._troubleshooting_proactive_summary_lock: asyncio.Lock | None = None
+        self._troubleshooting_proactive_summary_cache: dict[str, Any] | None = None
+        self._troubleshooting_proactive_summary_cached_at = 0.0
+
+    def _troubleshooting_summary_lock(self) -> asyncio.Lock:
+        lock = self._troubleshooting_proactive_summary_lock
+        if lock is None:
+            lock = asyncio.Lock()
+            self._troubleshooting_proactive_summary_lock = lock
+        return lock
+
+    async def _cached_troubleshooting_proactive_summary(self, data: dict[str, Any]) -> dict[str, Any]:
+        now = time.monotonic()
+        cache = self._troubleshooting_proactive_summary_cache
+        ttl = max(1.0, float(self.TROUBLESHOOTING_PROACTIVE_SUMMARY_CACHE_SECONDS))
+        if cache is not None and now - self._troubleshooting_proactive_summary_cached_at < ttl:
+            return deepcopy(cache)
+        lock = self._troubleshooting_summary_lock()
+        # A diagnostics request must never queue behind a slow SQLite snapshot
+        # build when a last-good response is available.
+        if lock.locked() and cache is not None:
+            return deepcopy(cache)
+        async with lock:
+            now = time.monotonic()
+            cache = self._troubleshooting_proactive_summary_cache
+            if cache is not None and now - self._troubleshooting_proactive_summary_cached_at < ttl:
+                return deepcopy(cache)
+            try:
+                result = await asyncio.to_thread(self._build_troubleshooting_proactive_summary, data)
+            except Exception as exc:
+                if cache is not None:
+                    logger.warning("[PrivateCompanionPage] 排障主动摘要刷新失败，返回最近成功缓存: %s", exc)
+                    return deepcopy(cache)
+                raise
+            self._troubleshooting_proactive_summary_cache = deepcopy(result)
+            self._troubleshooting_proactive_summary_cached_at = time.monotonic()
+            return result
+
+    def _build_troubleshooting_proactive_summary(self, data: dict[str, Any]) -> dict[str, Any]:
+        users = data.get("users") if isinstance(data.get("users"), dict) else {}
+        # Resolve each relationship snapshot once for this request.  The marker
+        # is request-local and lets downstream summary helpers reuse it without
+        # opening another synchronous REQ-041 SQLite transaction.
+        resolved_users: dict[str, Any] = {}
+        for user_id, raw_user in users.items():
+            if not isinstance(raw_user, dict):
+                resolved_users[user_id] = raw_user
+                continue
+            user = dict(raw_user)
+            try:
+                snapshot_getter = getattr(self.plugin, "_req041_relationship_snapshot_view", None)
+                snapshot = snapshot_getter(
+                    user,
+                    source="troubleshooting_summary",
+                ) if callable(snapshot_getter) else user
+                if isinstance(snapshot, dict):
+                    user = dict(snapshot)
+            except Exception:
+                user = dict(raw_user)
+            user["_req041_relationship_snapshot_resolved"] = True
+            resolved_users[user_id] = user
+        scoped = dict(data)
+        scoped["users"] = resolved_users
+        return self._proactive_task_summary(scoped)
 
     @staticmethod
     def _p4_page_status_projection() -> dict[str, Any]:
@@ -5114,7 +5179,7 @@ class PrivateCompanionPageApi(
         linked_snapshotter = getattr(bridge, "page_snapshot", None) if bridge is not None else None
         if callable(linked_snapshotter):
             try:
-                return self._ok(linked_snapshotter())
+                return self._ok(self._normalize_reality_touch_snapshot(linked_snapshotter()))
             except Exception as exc:
                 logger.error("[PrivateCompanionPage] 获取现实触及联动状态失败: %s", exc, exc_info=True)
                 return self._exception_error("获取现实触及联动状态失败")
@@ -5140,6 +5205,7 @@ class PrivateCompanionPageApi(
                 snapshot = result.get("data") if isinstance(result.get("data"), dict) else {}
                 if isinstance(result.get("result"), dict):
                     snapshot["action_result"] = result["result"]
+                snapshot = self._normalize_reality_touch_snapshot(snapshot)
                 snapshot["message"] = self._single_line(result.get("message"), 240) or "现实触及联动操作已完成"
                 return self._ok(snapshot)
             except Exception as exc:
@@ -5149,6 +5215,28 @@ class PrivateCompanionPageApi(
             "现实触及已由“我会来到你身边”管理，请先安装并启用 astrbot_plugin_reality_companion。",
             status_code=503,
         )
+
+    @staticmethod
+    def _normalize_reality_touch_snapshot(snapshot: Any) -> dict[str, Any]:
+        """Normalize snapshots from old and new Reality Companion bridges.
+
+        Older embedded MiHome snapshots expose auth/login/device fields but do
+        not include the newer ``available`` marker.  Keep an explicit false
+        authoritative while deriving availability from the capability payload
+        when the marker is absent.
+        """
+        normalized = dict(snapshot) if isinstance(snapshot, dict) else {}
+        mihome = normalized.get("mihome")
+        if not isinstance(mihome, dict):
+            return normalized
+        mihome = dict(mihome)
+        if "available" not in mihome:
+            mihome["available"] = any(
+                key in mihome
+                for key in ("auth", "login", "devices", "mappings", "tool_settings")
+            )
+        normalized["mihome"] = mihome
+        return normalized
 
     async def update_settings(self) -> dict[str, Any]:
         payload = await request.get_json(silent=True) or {}
@@ -6126,7 +6214,7 @@ class PrivateCompanionPageApi(
                 all_diagnostics.append(tune_item)
             all_diagnostics = self._troubleshooting_diagnostics_with_types(all_diagnostics)
             diagnostics = self._filter_suppressed_troubleshooting_warnings(all_diagnostics, suppressed_keys)
-            proactive_tasks = self._proactive_task_summary(data)
+            proactive_tasks = await self._cached_troubleshooting_proactive_summary(data)
             proactive_candidates = self._proactive_candidate_summary(data)
             token_stats = self._token_stats_payload(data.get("token_usage", {}))
             cache = self._cache_summary(data)
@@ -16577,9 +16665,31 @@ class PrivateCompanionPageApi(
         platform_profile = platform_profile_getter(umo=umo) if callable(platform_profile_getter) else {}
         platform_kind = self._single_line((platform_profile or {}).get("kind"), 40) or ("onebot" if is_qq_user else "generic")
         nickname = self._single_line(user.get("nickname"), 40)
-        generic_names = {"用户", "主人", "主要用户", "默认用户"}
+        generic_names = {"用户", "主人", "主要用户", "默认用户", "临时会话"}
+        profile_origin = self._single_line(user.get("profile_origin"), 40)
+        capabilities = user.get("unified_profile_capabilities") if isinstance(user.get("unified_profile_capabilities"), dict) else {}
+        grant_source = self._single_line(capabilities.get("grant_source"), 60)
+        group_observation_identity = bool(
+            profile_origin == "group_observation"
+            or user.get("observation_only")
+            or (
+                grant_source == "legacy_effective_migration"
+                and not umo
+                and not self._float(last_seen)
+            )
+        )
+        directory_scope = "group" if group_observation_identity else "private"
         if is_qq_user:
             display_name = nickname if nickname and nickname not in generic_names else user_id_text
+            if group_observation_identity:
+                resolver = getattr(self.plugin, "_group_member_identity_name", None)
+                if callable(resolver):
+                    try:
+                        resolved = self._single_line(resolver(user_id_text, nickname, limit=40), 40)
+                        if resolved and resolved != user_id_text:
+                            display_name = resolved
+                    except Exception:
+                        pass
         elif platform_kind == "qq_official":
             display_name = nickname if nickname and nickname not in generic_names else f"QQ 官方 · {user_id_text[:8]}"
         else:
@@ -16690,6 +16800,8 @@ class PrivateCompanionPageApi(
         return {
             "user_id": user_id_text,
             "display_name": display_name,
+            "directory_scope": directory_scope,
+            "observation_only": group_observation_identity,
             "is_qq_user": is_qq_user,
             "platform_kind": platform_kind,
             "platform_label": self._single_line((platform_profile or {}).get("label"), 60),
@@ -19842,6 +19954,7 @@ class PrivateCompanionPageApi(
             "enable_group_slang_learning",
             "enable_group_member_profiles",
             "enable_group_context_injection",
+            "enable_group_history_injection",
             "enable_group_image_understanding",
             "enable_group_image_wakeup",
             "enable_group_injection_guard",
@@ -22006,6 +22119,7 @@ class PrivateCompanionPageApi(
             "tts_conversion_scope",
             "tts_conversion_provider_id",
             "tts_extra_prompt",
+            "tts_trigger_keywords",
             "tts_frequency_control_mode",
             "tts_constraint_mode",
             "tts_session_min_interval_seconds",
@@ -22232,6 +22346,8 @@ class PrivateCompanionPageApi(
             "group_repeat_interrupt_text",
             "group_repeat_interrupt_image_path",
             "group_scene_recent_limit",
+            "enable_group_history_injection",
+            "group_scene_recent_max_chars",
             "enable_group_reality_promise_guard",
             "group_wakeup_direct_words",
             "group_wakeup_owner_direct_words",
@@ -22487,6 +22603,8 @@ class PrivateCompanionPageApi(
                 values[key] = persisted
         segmented_setting_keys = (
             "enable_segmented_proactive_reply",
+            "enable_llm_controlled_segmenting",
+            "enable_segmented_plugin_rules",
             "segmented_proactive_scope",
             "segmented_proactive_chat_scope",
             "enable_segmented_proactive_chat_profiles",
@@ -24468,6 +24586,7 @@ class PrivateCompanionPageApi(
             "tts_conversion_scope",
             "tts_conversion_provider_id",
             "tts_extra_prompt",
+            "tts_trigger_keywords",
             "tts_frequency_control_mode",
             "tts_constraint_mode",
             "tts_session_min_interval_seconds",
@@ -25011,6 +25130,7 @@ class PrivateCompanionPageApi(
             "enable_group_slang_learning",
             "enable_group_member_profiles",
             "enable_group_context_injection",
+            "enable_group_history_injection",
             "enable_group_image_understanding",
             "enable_group_image_wakeup",
             "enable_group_injection_guard",
@@ -25271,6 +25391,7 @@ class PrivateCompanionPageApi(
             "tts_conversion_scope",
             "tts_conversion_provider_id",
             "tts_extra_prompt",
+            "tts_trigger_keywords",
             "tts_frequency_control_mode",
             "tts_constraint_mode",
             "tts_session_min_interval_seconds",
@@ -25423,6 +25544,8 @@ class PrivateCompanionPageApi(
             "group_image_vision_wait_seconds",
             "group_image_max_images",
             "enable_segmented_proactive_reply",
+            "enable_llm_controlled_segmenting",
+            "enable_segmented_plugin_rules",
             "segmented_proactive_scope",
             "segmented_proactive_chat_scope",
             "enable_segmented_proactive_chat_profiles",
@@ -25483,6 +25606,8 @@ class PrivateCompanionPageApi(
             "group_repeat_interrupt_text",
             "group_repeat_interrupt_image_path",
             "group_scene_recent_limit",
+            "enable_group_history_injection",
+            "group_scene_recent_max_chars",
             "enable_group_injection_guard",
             "enable_group_persona_denoise",
             "group_wakeup_direct_words",
@@ -27983,7 +28108,22 @@ class PrivateCompanionPageApi(
                 else getattr(self.plugin, "max_daily_messages", 0)
             )
             next_for_state = self._float(user.get("next_proactive_at"))
-            if bool(user.get("enabled", True)):
+            proactive_gate = getattr(self.plugin, "_user_enabled_for_proactive", None)
+            if callable(proactive_gate):
+                try:
+                    proactive_enabled = bool(proactive_gate(str(user_id), user))
+                except Exception:
+                    proactive_enabled = False
+            else:
+                capabilities = user.get("unified_profile_capabilities")
+                proactive_enabled = bool(
+                    user.get("proactive_private_enabled") is True
+                    or (
+                        isinstance(capabilities, dict)
+                        and capabilities.get("proactive_private_enabled") is True
+                    )
+                )
+            if bool(user.get("enabled", True)) and proactive_enabled:
                 if should_show_user_state(
                     str(user_id),
                     user,

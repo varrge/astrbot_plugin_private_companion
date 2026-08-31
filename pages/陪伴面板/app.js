@@ -54,8 +54,12 @@ const state = {
   selectedUserId: "",
   userDetailCache: {},
   userDetailView: "overview",
-  userScopeFilter: "all",
+  userScopeFilter: "private",
   userStatusFilter: "all",
+  selectedDirectoryGroupId: "",
+  directoryGroupExpanded: false,
+  directoryGroupDetails: {},
+  selectedDirectoryMemberId: "",
   learningSection: "expressions",
   expressionWorkspaceView: "library",
   selectedExpressionReviewRuleId: "",
@@ -1335,7 +1339,7 @@ const featureMeta = {
   enable_hunger_state: ["饥饿/胃口状态", "开启后视为可用，允许当前扮演状态出现饿、胃口不好或想吃东西。"],
   enable_qq_presence_sync: ["同步 QQ 在线状态", "让日程细化把在线/忙碌等基础状态同步到 QQ；不包含自定义短状态。"],
   enable_qq_custom_presence_sync: ["同步 QQ 自定义短状态", "默认关闭；仅协议端明确支持时再开启，用于“专注中/休息中”等短状态。"],
-  enable_segmented_proactive_reply: ["分段发送", "把文字拆成自然短句，并统一安排语音、图片、@、表情与附件所在的消息链。"],
+  enable_segmented_proactive_reply: ["分段发送", "分段模块总开关；可分别启用 LLM 自主边界和插件规则补充分段，并统一安排语音、图片、@、表情与附件所在的消息链。"],
   inject_passive_states: ["被动状态注入", "普通聊天前注入“当前扮演状态”，只影响语气、长短和节奏。"],
   enable_passive_state_delta_injection: ["被动状态增量注入", "同一会话只在状态首次出现、明显变化或用户询问近况时注入短状态摘要，减少重复动态提示词。"],
   enable_passive_state_continuity_anchor: ["被动状态连续性锚点", "默认关闭；仅在私聊被动增量注入的状态未变化轮次，注入不超过 300 字的 Bot 当下连续性提示。"],
@@ -1787,6 +1791,8 @@ const proactiveOnlyLockedFeatureKeys = new Set([
   "enable_livingmemory_integration",
   "enable_tts_enhancement",
   "enable_segmented_proactive_reply",
+  "enable_llm_controlled_segmenting",
+  "enable_segmented_plugin_rules",
 ]);
 
 function proactiveOnlyModeEnabled() {
@@ -1994,6 +2000,7 @@ const configLabels = {
   tts_session_min_interval_seconds: "TTS会话最小间隔秒数",
   tts_private_min_interval_seconds: "私聊TTS最小间隔秒数",
   tts_group_min_interval_seconds: "群聊TTS最小间隔秒数",
+  tts_trigger_keywords: "TTS关键词触发",
   tts_trigger_probability: "TTS全局触发概率(%)",
   tts_private_trigger_probability: "私聊TTS触发概率(%)",
   tts_group_trigger_probability: "群聊TTS触发概率(%)",
@@ -2059,6 +2066,8 @@ const configLabels = {
   enable_private_image_vision_cache: "重复图片转述缓存",
   private_image_vision_cache_max_items: "图片转述缓存上限",
   enable_segmented_proactive_reply: "分段发送",
+  enable_llm_controlled_segmenting: "LLM 自主分段",
+  enable_segmented_plugin_rules: "插件规则分段",
   segmented_proactive_scope: "分段作用范围",
   segmented_proactive_chat_scope: "分段会话范围",
   enable_segmented_proactive_chat_profiles: "私聊/群聊独立配置",
@@ -2121,6 +2130,7 @@ const configLabels = {
   group_air_guard_max_bot_replies: "窗口内最大 Bot 回复数",
   group_air_guard_polite_loop_limit: "礼貌收尾循环上限",
   enable_group_context_injection: "群上下文注入",
+  enable_group_history_injection: "启用群聊历史消息注入",
   intercept_astrbot_group_context: "拦截AstrBot群聊对话注入",
   enable_group_image_understanding: "群聊图片理解增强",
   enable_group_image_wakeup: "图片命中唤醒 Bot",
@@ -2299,6 +2309,7 @@ const configLabels = {
   group_repeat_interrupt_text: "打断文本",
   group_repeat_interrupt_image_path: "打断表情包路径",
   group_scene_recent_limit: "群聊上下文消息数",
+  group_scene_recent_max_chars: "群聊上下文最大注入字数",
   group_wakeup_direct_words: "强唤醒词",
   enable_group_bot_name_wakeup: "Bot 名字作为强唤醒词",
   group_wakeup_owner_direct_words: "主要用户专属强唤醒词",
@@ -2797,6 +2808,7 @@ const configDescriptions = {
   tts_conversion_scope: "统一控制快速标签自动语音和后处理路径。局部转换只朗读最适合听的一段；全量转换要求朗读整条回复的全部有效内容。",
   tts_conversion_provider_id: "用于后处理判断+翻译、快速标签自动语音、语种修正和中文释义补全的文本模型，不是语音合成模型。转换时会参考当前 AstrBot 人格的语气、称呼和距离感；留空时后处理模式会保持纯文本，显式标签仍可由插件处理。",
   tts_extra_prompt: "只填写本人格或声线的额外要求。基础 <pc_tts> 格式、目标语种和 provider 情绪标签适配规则会自动生成，留空最稳。",
+  tts_trigger_keywords: "可选。用户消息包含任一关键词时按明确语音请求处理；支持逗号、分号或换行分隔，留空关闭。仍遵守会话冷却、Provider 可用性和安全降级。",
   tts_frequency_control_mode: "选择频率规则。全局频控：用概率影响快速标签模式下 LLM 是否倾向输出 TTS，并控制后处理模式是否进入判断+翻译；弱约束下显式 <pc_tts>/<tts> 不再被概率剥离，只受 provider 和会话间隔保护；强约束下按约束强度硬拦。",
   tts_constraint_mode: "仅快速标签模式 + 全局频控生效。弱约束只在概率命中时注入语音规则；强约束会在冷却内反向提示本轮禁止语音，并在发送前阻止语音生成。后处理模式不使用该项。",
   tts_session_min_interval_seconds: "仅全局频控生效。私聊/群聊未单独覆盖时使用的默认最小间隔；0 表示不限制。",
@@ -2868,6 +2880,8 @@ const configDescriptions = {
   enable_private_image_vision_cache: "开启后，同一张图片或表情包会按内容哈希复用上次视觉摘要，避免重复调用识图模型；会保留压缩预览图用于管理，不保留原始大图，也不会缓存最终聊天回复。",
   private_image_vision_cache_max_items: "最多保留多少条图片视觉摘要缓存。达到上限后会清理最久未命中的旧缓存，0 表示不限制。",
   segmented_proactive_threshold: "纯文本短于或等于该字数时才考虑分段；太长的内容保持一整条，避免读起来散。",
+  enable_llm_controlled_segmenting: "允许直接回复使用的 LLM 通过单独一行 <<PRIVATE_COMPANION_SPLIT>> 控制消息边界。默认输出一条消息；长文、说明、教程、代码、列表和引用尽量不要主动分段。",
+  enable_segmented_plugin_rules: "按标点、换行和分段词执行插件规则分段。默认开启；总开关保持升级前的值，因此旧版行为不会改变。关闭后仍可只使用 LLM 自主分段。",
   segmented_proactive_scope: "插件主动只影响插件主动消息；全部纯文本回复还会处理普通模型回复和插件生成的非命令文本。回复引用固定跟随第一段，语音、图片、@、平台表情与附件按各自位置策略编排。",
   segmented_proactive_chat_scope: "控制分段在哪类会话生效：全部、仅私聊或仅群聊。不匹配的会话会保持整条发送。",
   enable_segmented_proactive_chat_profiles: "开启后，私聊和群聊分别使用自己的启用状态、作用范围、分段上限、合并发送和间隔；分隔符、内容清理/替换和媒体组件位置继续共享。关闭时兼容旧版会话范围设置。",
@@ -2875,7 +2889,7 @@ const configDescriptions = {
   segmented_proactive_private_scope: "私聊配置下，选择只处理插件主动消息，或连普通模型纯文本回复也一起分段。",
   segmented_proactive_private_threshold: "私聊中，纯文本超过该字数时保持整条发送，避免长文被切碎。",
   segmented_proactive_private_min_segment_chars: "私聊中，过短的片段会并入相邻消息，避免单独发送“嗯”“哈哈”等短句。",
-  segmented_proactive_private_max_segments: "私聊单条文本最多拆成几条消息。",
+  segmented_proactive_private_max_segments: "私聊插件规则分段的文本段上限；LLM 自主分段不会被截断，但会占用插件规则的剩余段数。",
   segmented_proactive_private_send_as_forward: "私聊切出多段时优先打包成合并转发消息；平台不支持时回退普通分段。",
   segmented_proactive_private_interval_method: "私聊分段之间使用按字数对数间隔或随机间隔。",
   segmented_proactive_private_interval_min: "私聊随机间隔的下限；普通回复只影响后台补发片段。",
@@ -2885,14 +2899,14 @@ const configDescriptions = {
   segmented_proactive_group_scope: "群聊配置下，选择只处理插件主动消息，或连普通模型纯文本回复也一起分段。",
   segmented_proactive_group_threshold: "群聊中，纯文本超过该字数时保持整条发送，避免刷屏式长文拆分。",
   segmented_proactive_group_min_segment_chars: "群聊中，过短的片段会并入相邻消息，减少刷屏。",
-  segmented_proactive_group_max_segments: "群聊单条文本最多拆成几条消息。",
+  segmented_proactive_group_max_segments: "群聊插件规则分段的文本段上限；LLM 自主分段不会被截断，但会占用插件规则的剩余段数。",
   segmented_proactive_group_send_as_forward: "群聊切出多段时优先打包成合并转发消息；平台不支持时回退普通分段。",
   segmented_proactive_group_interval_method: "群聊分段之间使用按字数对数间隔或随机间隔。",
   segmented_proactive_group_interval_min: "群聊随机间隔的下限；普通回复只影响后台补发片段。",
   segmented_proactive_group_interval_max: "群聊随机间隔的上限；普通回复只影响后台补发片段。",
   segmented_proactive_group_log_base: "群聊按字数对数计算间隔时使用的底数。",
   segmented_proactive_min_segment_chars: "分段后短于或等于该字数的片段会并入相邻消息，避免“哈哈”“我也觉得”这类附和语单独发出。",
-  segmented_proactive_max_segments: "一次主动文本最多拆成几条。默认 3，过高会显得刷屏；图片、语音和附加组件不占用这个文本段数。",
+  segmented_proactive_max_segments: "插件规则分段的文本段上限 M。LLM 自主分段已有 N 段时，插件最多再增加 M-N 段；N 大于或等于 M 时保留全部 LLM 段并跳过插件规则。",
   segmented_proactive_send_as_forward: "开启后，切出多段时优先打包成合并转发消息发送；平台不支持时自动回退为普通逐条分段。",
   segmented_proactive_voice_strategy: "语音默认单独发送。选择嵌入时会和相邻正文进入同一消息链；回复引用始终优先绑定第一段正文。",
   segmented_proactive_image_strategy: "控制普通图片的位置。表情包素材库生成的图片使用下方“表情包位置”，不会被普通图片设置覆盖。",
@@ -2931,6 +2945,7 @@ const configDescriptions = {
   group_air_guard_max_bot_replies: "窗口内 Bot 回复达到该次数后，后续明确唤醒也会硬拦截，防止机器人互相引用刷屏。建议 3。",
   group_air_guard_polite_loop_limit: "窗口内 Bot 已回复过几次晚安/谢谢/拜拜等收尾话术后，再遇到类似消息就静默。建议 1-2。",
   enable_group_context_injection: "开启后，群聊回复会参考最近群消息、当前话题、活跃成员和群内氛围；关闭后只按当前单条消息理解。",
+  enable_group_history_injection: "开启后，主对话会接收插件整理的用户与 Bot 群聊历史时间线。关闭后不注入群聊历史消息，也不拦截 AstrBot 会话历史和官方群聊 ICL；当前发言者、场景和安全边界仍可注入。",
   intercept_astrbot_group_context: "开启后，仅在插件群上下文成功注入时排除本轮 AstrBot 会话历史和官方群聊 ICL；不会删除 AstrBot 已保存记录，插件注入失败时仍由 AstrBot 上下文回退。",
   enable_group_image_understanding: "控制是否为群聊图片发起新的视觉识别。关闭后不会调用视觉模型，但当前图片命中已有缓存或群观察摘要时仍会注入语义；开启后只在允许观察的群中识别新图片，普通观察不等待，真正触发回复时才有限等待。建议关闭 AstrBot 官方“自动理解图片”，避免重复调用。",
   enable_group_image_wakeup: "仅在群聊图片理解和群聊唤醒强化同时开启时生效。视觉摘要命中 Bot 名称、强唤醒词或主要用户专属强唤醒词后，才把当前图片消息接入群聊回复链；弱相关唤醒词不会仅凭图片直接触发。会复用群聊图片等待秒数，设为 0 时只使用已完成的视觉结果。",
@@ -2951,6 +2966,7 @@ const configDescriptions = {
   group_repeat_interrupt_text: "选择文本打断时发送的句子，例如“禁止复读”。",
   group_repeat_interrupt_image_path: "表情包路径。填写后可用图片代替打断文本。",
   group_scene_recent_limit: "主对话每轮最多注入多少条用户与 Bot 群消息；实际不超过群聊最近消息上限。",
+  group_scene_recent_max_chars: "主对话每轮注入的用户与 Bot 群聊正文合计最多包含多少字符；不统计 XML 标签、身份和时间等结构化字段。",
   enable_group_reality_promise_guard: "仅群聊生效。开启后 Bot 不会承诺自己能拉人、修网、开房间、登录或操作现实设备；私聊扮演不受影响。",
   group_wakeup_direct_words: "消息中出现即唤醒 Bot。适合填写昵称、固定称呼或其他明确叫法。多个词可用换行、逗号或顿号分隔。",
   enable_group_bot_name_wakeup: "开启后，当前人格的 bot_name 自动作为强唤醒词；关闭后只使用手工强唤醒词。",
@@ -3320,7 +3336,7 @@ const featureSettingGroups = {
   enable_daily_diary: ["daily_diary_time", "daily_diary_form", "daily_diary_length", "daily_diary_creativity", "daily_diary_custom_direction", "daily_diary_generate_share_seed", "max_diary_entries"],
   enable_rest_reply_simulation: ["rest_reply_mode", "rest_reply_probability", "rest_reply_llm_threshold", "rest_reply_active_windows", "rest_reply_awake_grace_minutes", "enable_rest_backlog_reply", "rest_backlog_max_messages", "REST_WAKEUP_PROVIDER_ID"],
   enable_busy_reply_gate: ["busy_reply_min_delay_seconds", "busy_reply_max_delay_seconds", "busy_reply_proactive_resume_buffer_minutes"],
-  enable_segmented_proactive_reply: ["enable_segmented_proactive_chat_profiles", "segmented_proactive_private_enabled", "segmented_proactive_private_scope", "segmented_proactive_private_threshold", "segmented_proactive_private_min_segment_chars", "segmented_proactive_private_max_segments", "segmented_proactive_private_send_as_forward", "segmented_proactive_private_interval_method", "segmented_proactive_private_interval_min", "segmented_proactive_private_interval_max", "segmented_proactive_private_log_base", "segmented_proactive_group_enabled", "segmented_proactive_group_scope", "segmented_proactive_group_threshold", "segmented_proactive_group_min_segment_chars", "segmented_proactive_group_max_segments", "segmented_proactive_group_send_as_forward", "segmented_proactive_group_interval_method", "segmented_proactive_group_interval_min", "segmented_proactive_group_interval_max", "segmented_proactive_group_log_base", "segmented_proactive_scope", "segmented_proactive_chat_scope", "segmented_proactive_threshold", "segmented_proactive_min_segment_chars", "segmented_proactive_max_segments", "segmented_proactive_send_as_forward", "segmented_proactive_voice_strategy", "segmented_proactive_image_strategy", "segmented_proactive_at_strategy", "segmented_proactive_face_strategy", "segmented_proactive_component_order", "reaction_expression_delivery_mode", "segmented_proactive_other_strategy", "segmented_proactive_split_mode", "enable_qq_official_segmented_reply", "segmented_proactive_match_width_variants", "segmented_proactive_regex", "segmented_proactive_split_words", "enable_segmented_proactive_content_cleanup", "segmented_proactive_content_cleanup_scope", "segmented_proactive_content_cleanup_rule", "segmented_proactive_content_cleanup_words", "enable_segmented_proactive_content_replacement", "segmented_proactive_content_replacements", "segmented_proactive_interval_method", "segmented_proactive_interval_min", "segmented_proactive_interval_max", "segmented_proactive_log_base"],
+  enable_segmented_proactive_reply: ["enable_llm_controlled_segmenting", "enable_segmented_plugin_rules", "enable_segmented_proactive_chat_profiles", "segmented_proactive_private_enabled", "segmented_proactive_private_scope", "segmented_proactive_private_threshold", "segmented_proactive_private_min_segment_chars", "segmented_proactive_private_max_segments", "segmented_proactive_private_send_as_forward", "segmented_proactive_private_interval_method", "segmented_proactive_private_interval_min", "segmented_proactive_private_interval_max", "segmented_proactive_private_log_base", "segmented_proactive_group_enabled", "segmented_proactive_group_scope", "segmented_proactive_group_threshold", "segmented_proactive_group_min_segment_chars", "segmented_proactive_group_max_segments", "segmented_proactive_group_send_as_forward", "segmented_proactive_group_interval_method", "segmented_proactive_group_interval_min", "segmented_proactive_group_interval_max", "segmented_proactive_group_log_base", "segmented_proactive_scope", "segmented_proactive_chat_scope", "segmented_proactive_threshold", "segmented_proactive_min_segment_chars", "segmented_proactive_max_segments", "segmented_proactive_send_as_forward", "segmented_proactive_voice_strategy", "segmented_proactive_image_strategy", "segmented_proactive_at_strategy", "segmented_proactive_face_strategy", "segmented_proactive_component_order", "reaction_expression_delivery_mode", "segmented_proactive_other_strategy", "segmented_proactive_split_mode", "enable_qq_official_segmented_reply", "segmented_proactive_match_width_variants", "segmented_proactive_regex", "segmented_proactive_split_words", "enable_segmented_proactive_content_cleanup", "segmented_proactive_content_cleanup_scope", "segmented_proactive_content_cleanup_rule", "segmented_proactive_content_cleanup_words", "enable_segmented_proactive_content_replacement", "segmented_proactive_content_replacements", "segmented_proactive_interval_method", "segmented_proactive_interval_min", "segmented_proactive_interval_max", "segmented_proactive_log_base"],
   inject_passive_states: ["humanized_state_intensity", "enable_passive_state_delta_injection", "enable_passive_state_continuity_anchor"],
   enable_passive_state_delta_injection: ["enable_passive_state_continuity_anchor"],
   enable_health_state: ["humanized_state_intensity"],
@@ -3354,7 +3370,8 @@ const featureSettingGroups = {
   enable_group_conversation_followup: ["group_conversation_followup_seconds", "group_conversation_followup_max_turns", "GROUP_FOLLOWUP_JUDGE_PROVIDER_ID"],
   enable_group_air_reply_guard: ["group_air_guard_window_seconds", "group_air_guard_max_bot_replies", "group_air_guard_polite_loop_limit"],
   enable_group_high_intensity_mode: ["group_high_intensity_wakeup_window_seconds", "group_high_intensity_wakeup_threshold", "group_high_intensity_cooldown_seconds", "group_high_intensity_merge_seconds", "group_high_intensity_max_merge_messages", "group_high_intensity_merge_scope"],
-  enable_group_context_injection: ["max_group_recent_messages", "group_scene_recent_limit", "intercept_astrbot_group_context", "enable_group_scene_awareness", "FORWARD_MESSAGE_PROVIDER_ID"],
+  enable_group_context_injection: ["max_group_recent_messages", "enable_group_history_injection", "group_scene_recent_limit", "group_scene_recent_max_chars", "intercept_astrbot_group_context", "enable_group_scene_awareness", "FORWARD_MESSAGE_PROVIDER_ID"],
+  enable_group_history_injection: ["group_scene_recent_limit", "group_scene_recent_max_chars", "intercept_astrbot_group_context"],
   enable_group_injection_guard: ["enable_group_privacy_guard", "enable_group_third_party_portrait_guard", "enable_group_persona_denoise", "enable_group_reality_promise_guard"],
   enable_group_wakeup_enhancement: ["group_wakeup_direct_words", "enable_group_bot_name_wakeup", "group_wakeup_owner_direct_words", "group_wakeup_context_words", "group_wakeup_short_text_wait_seconds", "group_wakeup_cooldown_seconds", "group_wakeup_fatigue_limit", "group_wakeup_fatigue_decay_minutes", "group_wakeup_log_limit", "group_wakeup_interest_keywords", "group_wakeup_interest_probability", "enable_group_wakeup_question", "group_wakeup_question_threshold", "enable_group_wakeup_cold_group", "group_wakeup_cold_group_threshold", "group_wakeup_cold_group_idle_minutes", "group_wakeup_topic_interest_max_boost", "group_wakeup_generated_keyword_limit", "group_wakeup_debounce_pending_penalty", "enable_group_interjection", "group_interject_min_interval_minutes", "group_interject_max_daily", "enable_group_interjection_feedback", "GROUP_INTERJECT_PROVIDER_ID"],
   enable_group_member_profiles: ["enable_group_relationship_graph", "max_group_relationship_edges", "enable_group_slang_learning", "enable_group_slang_meanings", "enable_group_slang_web_search", "max_group_slang_terms", "group_slang_summary_minutes", "group_slang_web_search_terms", "group_slang_web_search_results", "enable_group_topic_threads", "max_group_topic_threads", "enable_group_episode_memory", "group_episode_refresh_minutes", "max_group_episodes", "GROUP_SLANG_PROVIDER_ID", "GROUP_EPISODE_PROVIDER_ID"],
@@ -3396,7 +3413,7 @@ const featureSettingGroups = {
   enable_reading_archive_preference_influence: ["reading_archive_preference_min_ratings", "reading_archive_preference_max_terms"],
   enable_unanswered_screen_peek_followup: ["unanswered_screen_peek_after_minutes", "unanswered_screen_peek_cooldown_minutes"],
   enable_goodnight_screen_check: ["goodnight_screen_check_delay_minutes"],
-  enable_tts_enhancement: ["tts_delivery_mode", "tts_voice_language", "tts_fishaudio_model", "tts_fishaudio_emotion_mode", "tts_foreign_text_mode", "tts_message_scope", "tts_conversion_scope", "tts_generation_mode", "tts_conversion_provider_id", "tts_extra_prompt", "tts_frequency_control_mode", "tts_constraint_mode", "tts_session_min_interval_seconds", "tts_private_min_interval_seconds", "tts_group_min_interval_seconds", "tts_trigger_probability", "tts_private_trigger_probability", "tts_group_trigger_probability", "enable_tts_local_playback", "enable_tts_local_playback_live_only", "tts_local_playback_volume", "enable_tts_live_subtitle_sync", "tts_live_subtitle_url", "tts_local_playback_min_interval_seconds", "auto_voice_enabled", "auto_voice_max_chars", "auto_voice_cooldown_seconds", "main_user_voice_probability", "main_user_mention_voice_keywords", "main_user_mention_voice_probability", "main_user_mention_voice_prompt"],
+  enable_tts_enhancement: ["tts_delivery_mode", "tts_voice_language", "tts_fishaudio_model", "tts_fishaudio_emotion_mode", "tts_foreign_text_mode", "tts_message_scope", "tts_conversion_scope", "tts_generation_mode", "tts_conversion_provider_id", "tts_extra_prompt", "tts_trigger_keywords", "tts_frequency_control_mode", "tts_constraint_mode", "tts_session_min_interval_seconds", "tts_private_min_interval_seconds", "tts_group_min_interval_seconds", "tts_trigger_probability", "tts_private_trigger_probability", "tts_group_trigger_probability", "enable_tts_local_playback", "enable_tts_local_playback_live_only", "tts_local_playback_volume", "enable_tts_live_subtitle_sync", "tts_live_subtitle_url", "tts_local_playback_min_interval_seconds", "auto_voice_enabled", "auto_voice_max_chars", "auto_voice_cooldown_seconds", "main_user_voice_probability", "main_user_mention_voice_keywords", "main_user_mention_voice_probability", "main_user_mention_voice_prompt"],
   enable_tts_local_playback: ["enable_tts_local_playback_live_only", "tts_local_playback_volume", "tts_local_playback_min_interval_seconds"],
   enable_creative_writing: ["enable_creative_work_read_guard", "creative_hidden_mode", "creative_inspiration_probability", "creative_share_probability", "creative_chars_per_session", "creative_max_active_projects", "creative_direction_prompt"],
   creative_hidden_mode: ["creative_share_probability"],
@@ -3808,7 +3825,7 @@ const featureSettingSections = {
     {
       title: "上下文范围",
       note: "控制回复前能参考多少近期群聊，以及是否做场景/对象理解。",
-      keys: ["max_group_recent_messages", "group_scene_recent_limit", "intercept_astrbot_group_context", "enable_group_scene_awareness"],
+      keys: ["max_group_recent_messages", "enable_group_history_injection", "group_scene_recent_limit", "group_scene_recent_max_chars", "intercept_astrbot_group_context", "enable_group_scene_awareness"],
     },
     {
       title: "合并消息模型",
@@ -4022,40 +4039,45 @@ const featureSettingSections = {
   ],
   enable_segmented_proactive_reply: [
     {
+      title: "分段管线",
+      note: "总开关关闭时两种分段都停用；LLM 自主分段使用单独一行控制标记，插件规则分段继续使用下方规则。",
+      keys: ["enable_llm_controlled_segmenting", "enable_segmented_plugin_rules"],
+    },
+    {
+      title: "模块作用范围",
+      note: "私聊/群聊范围同时约束 LLM 自主分段和插件规则分段；普通模型回复只有选择全部纯文本回复时才会使用自主分段。",
+      keys: ["segmented_proactive_scope", "segmented_proactive_chat_scope"],
+    },
+    {
       title: "私聊与群聊独立配置",
       note: "开启独立配置后，分别调整私聊和群聊的启用、作用范围、分段数量、合并发送和发送间隔；关闭时继续使用下方共享默认值。",
       keys: ["enable_segmented_proactive_chat_profiles", "segmented_proactive_private_enabled", "segmented_proactive_private_scope", "segmented_proactive_private_threshold", "segmented_proactive_private_min_segment_chars", "segmented_proactive_private_max_segments", "segmented_proactive_private_send_as_forward", "segmented_proactive_private_interval_method", "segmented_proactive_private_interval_min", "segmented_proactive_private_interval_max", "segmented_proactive_private_log_base", "segmented_proactive_group_enabled", "segmented_proactive_group_scope", "segmented_proactive_group_threshold", "segmented_proactive_group_min_segment_chars", "segmented_proactive_group_max_segments", "segmented_proactive_group_send_as_forward", "segmented_proactive_group_interval_method", "segmented_proactive_group_interval_min", "segmented_proactive_group_interval_max", "segmented_proactive_group_log_base"],
+    },
+    {
+      title: "两种分段管线共用设置",
+      note: "平台许可、最终发送方式和消息间隔作用于最终段列表；分段词由两条管线共用同一配置面板，但只用于插件规则补充分段。",
+      keys: ["enable_qq_official_segmented_reply", "segmented_proactive_match_width_variants", "segmented_proactive_split_words", "segmented_proactive_send_as_forward", "segmented_proactive_interval_method", "segmented_proactive_interval_min", "segmented_proactive_interval_max", "segmented_proactive_log_base"],
+    },
+    {
+      title: "内容清理",
+      note: "两种分段管线都在最终发送前应用；用于去掉句尾分隔符、空格或换行，括号和双引号内的内容会被保护。",
+      keys: ["enable_segmented_proactive_content_cleanup", "segmented_proactive_content_cleanup_scope", "segmented_proactive_content_cleanup_rule", "segmented_proactive_content_cleanup_words"],
+    },
+    {
+      title: "内容替换",
+      note: "两种分段管线都在最终发送前按顺序替换；网址与媒体标签会被保护。",
+      keys: ["enable_segmented_proactive_content_replacement", "segmented_proactive_content_replacements"],
+    },
+    {
+      title: "插件规则分段设置",
+      note: "LLM 已经产生 N 段时，插件最多补充 M-N 个边界，并优先尝试最长的可分段文本。",
+      keys: ["segmented_proactive_threshold", "segmented_proactive_min_segment_chars", "segmented_proactive_max_segments", "segmented_proactive_split_mode", "segmented_proactive_regex"],
     },
     {
       title: "组件发送位置",
       note: "先调整组件类型的整体先后，再决定每类组件是否嵌入正文或独立发送；回复引用固定跟随第一段正文。",
       kind: "component-placement",
       keys: ["segmented_proactive_component_order", "segmented_proactive_voice_strategy", "segmented_proactive_image_strategy", "segmented_proactive_at_strategy", "segmented_proactive_face_strategy", "reaction_expression_delivery_mode", "segmented_proactive_other_strategy"],
-    },
-    {
-      title: "共享切分规则与兼容默认值",
-      note: "分隔符与内容处理规则由两类会话共享；会话范围、长度和分段数在独立配置关闭时作为兼容默认值使用。",
-      keys: ["segmented_proactive_scope", "segmented_proactive_chat_scope", "segmented_proactive_threshold", "segmented_proactive_min_segment_chars", "segmented_proactive_max_segments", "segmented_proactive_split_mode", "enable_qq_official_segmented_reply", "segmented_proactive_match_width_variants", "segmented_proactive_regex", "segmented_proactive_split_words"],
-    },
-    {
-      title: "共享默认发送方式",
-      note: "独立配置关闭时使用；开启后请分别设置私聊和群聊的合并发送。",
-      keys: ["segmented_proactive_send_as_forward"],
-    },
-    {
-      title: "内容清理",
-      note: "用于去掉句尾分隔符、空格或换行；括号和双引号内的内容会被保护。",
-      keys: ["enable_segmented_proactive_content_cleanup", "segmented_proactive_content_cleanup_scope", "segmented_proactive_content_cleanup_rule", "segmented_proactive_content_cleanup_words"],
-    },
-    {
-      title: "内容替换",
-      note: "按顺序把指定原文替换成新内容，再执行长度判断和分段；网址与媒体标签会被保护。",
-      keys: ["enable_segmented_proactive_content_replacement", "segmented_proactive_content_replacements"],
-    },
-    {
-      title: "共享默认发送间隔",
-      note: "独立配置关闭时使用；开启后请分别设置私聊和群聊的发送间隔。",
-      keys: ["segmented_proactive_interval_method", "segmented_proactive_interval_min", "segmented_proactive_interval_max", "segmented_proactive_log_base"],
     },
   ],
   enable_photo_text_action: [
@@ -4175,7 +4197,7 @@ const featureSettingSections = {
     {
       title: "4. 触发概率",
       note: "全局频控用默认概率和间隔控制双路径；私聊/群聊覆盖项填 -1 则继承默认值。",
-      keys: ["tts_frequency_control_mode", "tts_constraint_mode", "tts_trigger_probability", "tts_private_trigger_probability", "tts_group_trigger_probability"],
+      keys: ["tts_frequency_control_mode", "tts_constraint_mode", "tts_trigger_keywords", "tts_trigger_probability", "tts_private_trigger_probability", "tts_group_trigger_probability"],
     },
     {
       title: "5. 会话间隔",
@@ -4413,6 +4435,8 @@ const featureSettingTypes = {
   segmented_proactive_chat_scope: { type: "select", options: [["all", "全部"], ["private", "仅私聊"], ["group", "仅群聊"]] },
   enable_segmented_proactive_chat_profiles: { type: "checkbox" },
   segmented_proactive_private_enabled: { type: "checkbox" },
+  enable_llm_controlled_segmenting: { type: "checkbox" },
+  enable_segmented_plugin_rules: { type: "checkbox" },
   segmented_proactive_private_scope: { type: "select", options: [["proactive_only", "仅插件主动"], ["all_llm", "全部纯文本回复"]] },
   segmented_proactive_private_threshold: { type: "number", min: 20, max: 1024, step: 2 },
   segmented_proactive_private_min_segment_chars: { type: "number", min: 1, max: 40, step: 1 },
@@ -7107,7 +7131,9 @@ function applyUserGroupLists(users, groups) {
   state.users = Array.isArray(users?.items) ? users.items : [];
   state.groups = Array.isArray(groups?.items) ? groups.items : [];
   state.userGroupListError = "";
-  if (!state.selectedUserId && state.users[0]) state.selectedUserId = state.users[0].user_id;
+  if (!state.selectedUserId && state.users.find((user) => user.directory_scope !== "group")) {
+    state.selectedUserId = state.users.find((user) => user.directory_scope !== "group").user_id;
+  }
   if (!state.selectedGroupId && state.groups[0]) state.selectedGroupId = state.groups[0].group_id;
 }
 
@@ -8704,7 +8730,9 @@ const setupGuideAdvancedItems = {
       kind: "feature",
       settings: [
         { key: "max_group_recent_messages", type: "number", label: "群聊最近消息上限", placeholder: "80", min: 20, max: 300 },
+        { key: "enable_group_history_injection", type: "bool", kind: "feature", label: "启用群聊历史消息注入", description: "关闭后不注入插件群聊历史，也不拦截 AstrBot 会话历史和官方群聊 ICL。" },
         { key: "group_scene_recent_limit", type: "number", label: "群聊上下文消息数", placeholder: "20", min: 2, max: 100, description: "主对话每轮最多注入多少条用户与 Bot 群消息；实际不超过群聊最近消息上限。" },
+        { key: "group_scene_recent_max_chars", type: "number", label: "群聊上下文最大注入字数", placeholder: "4000", min: 500, max: 20000, description: "只统计实际注入的用户与 Bot 聊天正文，不统计 XML 标签、身份和时间等结构化字段。" },
         { key: "intercept_astrbot_group_context", type: "bool", kind: "feature", label: "拦截AstrBot群聊对话注入", description: "插件群上下文成功注入时，排除本轮 AstrBot 会话历史和官方群聊 ICL，但保留其已保存记录。" },
         { key: "enable_group_scene_awareness", type: "bool", kind: "feature", label: "群聊场景感知", description: "判断当前话是对 Bot、群友还是全群。" },
         { key: "FORWARD_MESSAGE_PROVIDER_ID", type: "provider", label: "合并消息转述模型", description: "群聊引用/合并消息需要转述时使用。" },
@@ -15823,13 +15851,26 @@ function renderLearning() {
 
 function renderUsers() {
   const keyword = ($("#userFilter")?.value || "").trim().toLowerCase();
-  state.userScopeFilter = $("#userScopeFilter")?.value || state.userScopeFilter || "all";
+  state.userScopeFilter = state.userScopeFilter === "group" ? "group" : "private";
   state.userStatusFilter = $("#userStatusFilter")?.value || state.userStatusFilter || "all";
+  document.querySelectorAll("[data-directory-scope]").forEach((button) => {
+    const active = button.dataset.directoryScope === state.userScopeFilter;
+    button.classList.toggle("is-active", active);
+    button.setAttribute("aria-selected", active ? "true" : "false");
+  });
+  if (state.userScopeFilter === "group") {
+    $("#addUserOpen")?.setAttribute("hidden", "");
+    $("#aliasManageOpen")?.setAttribute("hidden", "");
+    renderGroupDirectory(keyword);
+    return;
+  }
+  $("#addUserOpen")?.removeAttribute("hidden");
+  $("#aliasManageOpen")?.removeAttribute("hidden");
   const rows = state.users.filter((user) => {
     const aliases = Array.isArray(user.alias_user_ids) ? user.alias_user_ids.join(" ") : "";
     const text = `${user.user_id} ${user.nickname} ${user.umo} ${aliases}`.toLowerCase();
     const matchesKeyword = !keyword || text.includes(keyword);
-    const matchesScope = state.userScopeFilter === "all" || state.userScopeFilter === "private";
+    const matchesScope = user.directory_scope !== "group";
     const matchesStatus = state.userStatusFilter === "all"
       || (state.userStatusFilter === "enabled" && user.proactive_private_enabled)
       || (state.userStatusFilter === "disabled" && !user.proactive_private_enabled);
@@ -15851,7 +15892,7 @@ function renderUsers() {
         </div>
       </article>
     `).join("")
-    : `<div class="user-roster-empty"><strong>${state.userScopeFilter === "group" ? "群聊成员即将接入" : "没有匹配的用户"}</strong><span>${state.userScopeFilter === "group" ? "目录结构已经预留，后续可以直接合并群成员数据。" : "尝试清除筛选条件或新增用户。"}</span></div>`;
+    : `<div class="user-roster-empty"><strong>没有匹配的私聊用户</strong><span>尝试清除筛选条件或切换到群聊目录。</span></div>`;
   document.querySelectorAll("[data-user-id]").forEach((row) => {
     row.addEventListener("click", async () => {
       state.selectedUserId = row.dataset.userId;
@@ -15866,6 +15907,98 @@ function renderUsers() {
     });
   });
   renderUserDetail();
+}
+
+function directoryMemberName(id, member) {
+  const item = member && typeof member === "object" ? member : {};
+  return String(item.identity_name || item.card || item.name || item.display_name || item.nickname || id || "未知成员").trim();
+}
+
+function renderGroupDirectory(keyword) {
+  const groups = (Array.isArray(state.groups) ? state.groups : []).filter((group) => {
+    const text = [group.group_id, group.name, group.group_name, group.display_name].join(" ").toLowerCase();
+    return !keyword || text.includes(keyword);
+  });
+  if (state.directoryGroupExpanded && !groups.some((group) => String(group.group_id) === String(state.selectedDirectoryGroupId))) {
+    state.selectedDirectoryGroupId = groups[0]?.group_id || "";
+    state.selectedDirectoryMemberId = "";
+  }
+  const selected = state.directoryGroupExpanded
+    ? groups.find((group) => String(group.group_id) === String(state.selectedDirectoryGroupId))
+    : null;
+  const detail = selected && state.directoryGroupDetails[String(state.selectedDirectoryGroupId)] || null;
+  const members = detail?.members && typeof detail.members === "object" ? detail.members : {};
+  const memberEntries = Object.entries(members)
+    .filter(([id, member]) => {
+      const text = `${id} ${directoryMemberName(id, member)}`.toLowerCase();
+      return !keyword || text.includes(keyword);
+    })
+    .sort(([leftId, left], [rightId, right]) => {
+      const leftCount = Number(left?.count || left?.message_count || 0);
+      const rightCount = Number(right?.count || right?.message_count || 0);
+      if (rightCount !== leftCount) return rightCount - leftCount;
+      const leftSeen = Number(left?.last_seen || left?.last_seen_ts || 0);
+      const rightSeen = Number(right?.last_seen || right?.last_seen_ts || 0);
+      if (rightSeen !== leftSeen) return rightSeen - leftSeen;
+      return directoryMemberName(leftId, left).localeCompare(directoryMemberName(rightId, right), "zh-CN");
+    });
+  const count = $("#userRosterCount");
+  if (count) count.textContent = selected ? `${memberEntries.length} 群友` : `${groups.length} 个群`;
+  $("#userRows").innerHTML = groups.length
+    ? groups.map((group) => {
+      const active = state.directoryGroupExpanded && String(group.group_id) === String(state.selectedDirectoryGroupId);
+      const groupDetail = state.directoryGroupDetails[String(group.group_id)];
+      const groupMembers = groupDetail?.members && typeof groupDetail.members === "object" ? groupDetail.members : {};
+      return `<article role="button" tabindex="0" data-directory-group-id="${escapeHtml(group.group_id)}" class="user-roster-item directory-group-item ${active ? "is-selected" : ""}" aria-current="${active ? "true" : "false"}">
+        <div class="user-avatar" aria-hidden="true">群</div><div class="user-roster-main"><div class="user-roster-name"><strong>${escapeHtml(groupDisplayName(group))}</strong></div><span class="user-roster-id mono">${escapeHtml(groupIdText(group))}</span><div class="user-roster-meta"><span>${Object.keys(groupMembers).length || group.member_count || 0} 位成员</span><span>${escapeHtml(group.last_seen || "暂无活跃")}</span></div></div><span class="directory-group-chevron" aria-hidden="true">${active ? "⌃" : "⌄"}</span>
+      </article>${active && detail ? `<div class="directory-member-list">${memberEntries.length ? memberEntries.map(([id, member]) => `<button type="button" data-directory-member-id="${escapeHtml(id)}" class="directory-member-row ${String(id) === String(state.selectedDirectoryMemberId) ? "is-selected" : ""}"><span class="user-avatar" aria-hidden="true">${escapeHtml(shortName(directoryMemberName(id, member), 2))}</span><span><strong>${escapeHtml(directoryMemberName(id, member))}</strong><small class="mono">${escapeHtml(id)}</small></span></button>`).join("") : `<div class="user-roster-empty"><strong>暂无群成员</strong><span>该群尚未记录可展示的成员。</span></div>`}</div>` : ""}`;
+    }).join("")
+    : `<div class="user-roster-empty"><strong>暂无群聊</strong><span>加载到群聊观测后会显示在这里。</span></div>`;
+  document.querySelectorAll("[data-directory-group-id]").forEach((row) => row.addEventListener("click", async () => {
+    const groupId = row.dataset.directoryGroupId;
+    const isExpandedGroup = state.directoryGroupExpanded && String(state.selectedDirectoryGroupId) === String(groupId);
+    if (isExpandedGroup) {
+      state.directoryGroupExpanded = false;
+      state.selectedDirectoryMemberId = "";
+      renderUsers();
+      return;
+    }
+    state.directoryGroupExpanded = true;
+    state.selectedDirectoryGroupId = groupId;
+    state.selectedDirectoryMemberId = "";
+    renderUsers();
+    if (!state.directoryGroupDetails[groupId]) {
+      try {
+        state.directoryGroupDetails[groupId] = await fetchJson(`/group?group_id=${encodeURIComponent(groupId)}`);
+        if (state.directoryGroupExpanded && String(state.selectedDirectoryGroupId) === String(groupId)) renderUsers();
+      } catch (error) {
+        showToast(`群成员读取失败：${error.message}`, "error");
+      }
+    }
+  }));
+  document.querySelectorAll("[data-directory-group-id]").forEach((row) => row.addEventListener("keydown", (event) => {
+    if (!["Enter", " "].includes(event.key)) return;
+    event.preventDefault();
+    row.click();
+  }));
+  document.querySelectorAll("[data-directory-member-id]").forEach((row) => row.addEventListener("click", (event) => {
+    event.stopPropagation();
+    state.selectedDirectoryMemberId = row.dataset.directoryMemberId;
+    renderUsers();
+  }));
+  renderDirectoryMemberDetail(detail, selected);
+}
+
+function renderDirectoryMemberDetail(detail, group) {
+  const box = $("#userDetail");
+  if (!box) return;
+  const member = detail?.members?.[state.selectedDirectoryMemberId];
+  if (!member || !group) {
+    box.innerHTML = `<div class="user-detail-empty"><span class="eyebrow">GROUP DIRECTORY</span><h3>选择一个群聊成员</h3><p>从左侧群聊导航中选择群，再查看群名片和互动资料。</p></div>`;
+    return;
+  }
+  const name = directoryMemberName(state.selectedDirectoryMemberId, member);
+  box.innerHTML = `<div class="user-detail-header"><div class="user-detail-identity"><div class="user-detail-avatar">${escapeHtml(shortName(name, 2))}</div><div><span class="eyebrow">群聊成员</span><h2>${escapeHtml(name)}</h2><p class="muted mono">${escapeHtml(state.selectedDirectoryMemberId)} · ${escapeHtml(groupDisplayName(group))}</p></div></div></div><div class="detail-grid"><section class="detail-card"><h3>成员资料</h3><dl class="definition-list"><div><dt>群名片</dt><dd>${escapeHtml(member.card || member.name || "未记录")}</dd></div><div><dt>显示昵称</dt><dd>${escapeHtml(member.display_name || member.nickname || "未记录")}</dd></div><div><dt>消息数</dt><dd>${escapeHtml(member.count || member.message_count || 0)}</dd></div></dl></section></div>`;
 }
 
 const RELATIONSHIP_INTERACTION_BANDS = [
@@ -23658,7 +23791,7 @@ function renderPersonaConfigManagement() {
         <label><span>目标人格</span><select name="persona_id">${detachOptions || '<option value="">暂无独立人格配置</option>'}</select></label>
         <div class="persona-config-detach-actions">
           <button type="button" data-persona-detach-preview ${detachOptions ? "" : "disabled"}>统计变更</button>
-          <button type="button" class="feature-param-save" data-persona-detach-apply disabled>确认脱离</button>
+          <button type="button" class="feature-param-save" data-persona-detach-apply ${state.personaDetachPreview ? "" : "disabled"}>确认脱离</button>
         </div>
         <div class="persona-config-detach-preview" data-persona-detach-result>${state.personaDetachPreview ? personaDetachPreviewHtml(state.personaDetachPreview) : "尚未统计变更。"}</div>
       </form>
@@ -23893,7 +24026,7 @@ function bindPersonaManagementActions(root) {
     const preview = state.personaDetachPreview;
     const personaId = String(detachSelect?.value || "").trim();
     if (!preview || !personaId) return showToast("请先统计变更", "error");
-    if (!window.confirm(`确认将“${personaDisplayLabel(personaId)}”原本跟随主人格的配置项以当前值写入自身配置吗？`)) return;
+    if (!consumePersonaDetachConfirmation(event.currentTarget)) return;
     const saved = await runAction(() => postJson("/persona/config/detach-apply", {
       persona_id: personaId,
       expected_revision: preview.revision ?? preview.persona_settings_revision ?? 0,
@@ -23904,6 +24037,41 @@ function bindPersonaManagementActions(root) {
     await loadRoleplayPersonas(true).catch(() => {});
     renderConfig();
   });
+}
+
+const personaDetachConfirmTimers = new WeakMap();
+
+function resetPersonaDetachConfirmation(button) {
+  if (!button) return;
+  const timer = personaDetachConfirmTimers.get(button);
+  if (timer) window.clearTimeout(timer);
+  personaDetachConfirmTimers.delete(button);
+  delete button.dataset.detachConfirmArmed;
+  button.classList.remove("is-confirming");
+  button.textContent = "确认脱离";
+  button.title = "将跟随主人格的配置写入当前人格；3 秒内再次点击确认";
+  button.removeAttribute("aria-pressed");
+}
+
+function consumePersonaDetachConfirmation(button) {
+  if (!button) return false;
+  if (button.dataset.detachConfirmArmed === "1") {
+    resetPersonaDetachConfirmation(button);
+    return true;
+  }
+  button.dataset.detachConfirmArmed = "1";
+  button.classList.add("is-confirming");
+  button.textContent = "再次点击确认";
+  button.title = "再次点击确认脱离主人格跟随";
+  button.setAttribute("aria-pressed", "true");
+  personaDetachConfirmTimers.set(
+    button,
+    window.setTimeout(() => {
+      resetPersonaDetachConfirmation(button);
+    }, 3000),
+  );
+  showToast("请再次点击确认脱离", "warning");
+  return false;
 }
 
 function personaDetachPreviewHtml(preview) {
@@ -25529,8 +25697,7 @@ function encodeSegmentedWordToken(value) {
   if (raw === " ") return "<space>";
   if (raw === "\n") return "<newline>";
   if (raw === "\t") return "<tab>";
-  if (raw === ",") return "<comma>";
-  if (raw === "，") return "<zh_comma>";
+  if (raw === "," || raw === "，") return raw;
   return raw;
 }
 
@@ -25539,6 +25706,8 @@ function parseSegmentedWordList(value) {
     return value.map(decodeSegmentedWordToken).filter((item) => item !== "");
   }
   const raw = String(value ?? "");
+  const singleToken = raw.trim();
+  if (singleToken === "," || singleToken === "，") return [singleToken];
   const parts = raw.includes("\n") || raw.includes("\r")
     ? raw.split(/\r?\n/)
     : raw.split(/[,、]+/);
@@ -25854,11 +26023,30 @@ function splitSegmentedWordsOutsideProtected(value, splitWords) {
 }
 
 function segmentedVisibleLen(value) {
-  return String(value || "").replace(/\s+/g, "").length;
+  return segmentedStripGeneratedPunctuationMarkers(value).replace(/\s+/g, "").length;
+}
+
+const SEGMENTED_GENERATED_PUNCTUATION_MARKER = "\uE000";
+
+function segmentedGeneratedPunctuation(value) {
+  return `${SEGMENTED_GENERATED_PUNCTUATION_MARKER}${value}`;
+}
+
+function segmentedCollapseGeneratedRepeatedPunctuation(value) {
+  let result = String(value || "");
+  ["，", ",", "。", "！", "？", "!", "?", "…", "~", "～"].forEach((punctuation) => {
+    const marked = segmentedGeneratedPunctuation(punctuation);
+    result = result.replace(new RegExp(`(?:${escapeRegex(marked)}){2,}`, "g"), marked);
+  });
+  return result;
+}
+
+function segmentedStripGeneratedPunctuationMarkers(value) {
+  return String(value || "").split(SEGMENTED_GENERATED_PUNCTUATION_MARKER).join("");
 }
 
 function segmentedIsSoftShort(value, minChars) {
-  const cleaned = String(value || "").replace(/\s+/g, " ").trim();
+  const cleaned = segmentedStripGeneratedPunctuationMarkers(value).replace(/\s+/g, " ").trim();
   if (!cleaned) return false;
   const body = cleaned.replace(/[。！？!?…~～,.，、\s]+$/g, "");
   if (segmentedVisibleLen(cleaned) <= Math.max(1, minChars)) return true;
@@ -25873,8 +26061,10 @@ function segmentedJoinPair(left, right) {
   if (!rhs) return lhs;
   if (/^(?:…+|\.{2,})$/.test(lhs)) return `${lhs}${rhs}`;
   if (/[！？!?]$/.test(lhs)) return `${lhs} ${rhs}`.trim();
-  let softened = lhs.replace(/[。…~～]+$/g, "，").replace(/[!?！？]+$/g, "，");
-  if (!/[，,、\s]$/.test(softened)) softened += "，";
+  const generatedComma = segmentedGeneratedPunctuation("，");
+  let softened = lhs.replace(/[。…~～]+$/g, generatedComma).replace(/[!?！？]+$/g, generatedComma);
+  if (!/[，,、\s]$/.test(softened)) softened += generatedComma;
+  softened = segmentedCollapseGeneratedRepeatedPunctuation(softened);
   return `${softened}${rhs.replace(/^\s+/, "")}`;
 }
 
@@ -25893,6 +26083,8 @@ function segmentedPreviewValues(root = document) {
   const settings = state.overview?.settings || {};
   const keys = [
     "enable_segmented_proactive_reply",
+    "enable_llm_controlled_segmenting",
+    "enable_segmented_plugin_rules",
     "segmented_proactive_scope",
     "segmented_proactive_chat_scope",
     "enable_segmented_proactive_chat_profiles",
@@ -25928,6 +26120,10 @@ function segmentedPreviewValues(root = document) {
     values[key] = value == null ? settings[key] : value;
   });
   values.enable_segmented_proactive_reply = toBool(values.enable_segmented_proactive_reply);
+  values.enable_llm_controlled_segmenting = toBool(values.enable_llm_controlled_segmenting);
+  values.enable_segmented_plugin_rules = values.enable_segmented_plugin_rules == null
+    ? true
+    : toBool(values.enable_segmented_plugin_rules);
   const masterSegmentedEnabled = values.enable_segmented_proactive_reply;
   values.segmented_proactive_send_as_forward = toBool(values.segmented_proactive_send_as_forward);
   values.segmented_proactive_match_width_variants = values.segmented_proactive_match_width_variants == null
@@ -25958,11 +26154,195 @@ function segmentedPreviewValues(root = document) {
   return values;
 }
 
+function splitLlmControlledPreview(text) {
+  const marker = "<<PRIVATE_COMPANION_SPLIT>>";
+  const lines = String(text || "").trim().split(/\r?\n/);
+  const parts = [];
+  let current = [];
+  let found = false;
+  let fenceChar = "";
+  let fenceWidth = 0;
+  lines.forEach((line) => {
+    const trimmed = line.trim();
+    if (!fenceChar) {
+      const opening = trimmed.match(/^(`{3,}|~{3,})/);
+      if (opening) {
+        fenceChar = opening[1][0];
+        fenceWidth = opening[1].length;
+        current.push(line);
+        return;
+      }
+    } else {
+      const closing = new RegExp(`^${fenceChar}{${fenceWidth},}\\s*$`);
+      if (closing.test(trimmed)) {
+        fenceChar = "";
+        fenceWidth = 0;
+        current.push(line);
+        return;
+      }
+    }
+    if (!fenceChar && trimmed === marker && !line.trimStart().startsWith(">")) {
+      found = true;
+      const body = current.join("\n").trim();
+      if (body) parts.push(body);
+      current = [];
+      return;
+    }
+    current.push(line);
+  });
+  const tail = current.join("\n").trim();
+  if (tail) parts.push(tail);
+  return found && parts.length > 1 ? parts : [String(text || "").trim()];
+}
+
+function hasFencedLlmMarkerPreview(text) {
+  const marker = "<<PRIVATE_COMPANION_SPLIT>>";
+  let fenceChar = "";
+  let fenceWidth = 0;
+  for (const rawLine of String(text || "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!fenceChar) {
+      const opening = line.match(/^(`{3,}|~{3,})/);
+      if (opening) {
+        fenceChar = opening[1][0];
+        fenceWidth = opening[1].length;
+      }
+      continue;
+    }
+    const closing = new RegExp(`^${fenceChar}{${fenceWidth},}\\s*$`);
+    if (closing.test(line)) {
+      fenceChar = "";
+      fenceWidth = 0;
+      continue;
+    }
+    if (line === marker) return true;
+  }
+  return false;
+}
+
+function applySegmentedPreviewCommonTransforms(text, values) {
+  let normalized = String(text || "").trim();
+  if (!normalized) return "";
+  if (values.enable_segmented_proactive_content_replacement) {
+    const [replaced, count] = applySegmentedPreviewReplacements(
+      normalized,
+      values.segmented_proactive_content_replacements,
+    );
+    if (count > 0 && replaced.trim()) normalized = replaced.trim();
+  }
+  if (!values.enable_segmented_proactive_content_cleanup) return normalized;
+
+  const splitMode = String(values.segmented_proactive_split_mode || "regex");
+  const cleanupScope = String(values.segmented_proactive_content_cleanup_scope || "all");
+  const cleanupWords = values.segmented_proactive_match_width_variants
+    ? expandSegmentedWidthVariantWords(parseSegmentedWordList(values.segmented_proactive_content_cleanup_words))
+    : parseSegmentedWordList(values.segmented_proactive_content_cleanup_words);
+  let cleanupRegex = null;
+  if (splitMode !== "words" && values.segmented_proactive_content_cleanup_rule) {
+    try {
+      cleanupRegex = new RegExp(String(values.segmented_proactive_content_cleanup_rule), "g");
+    } catch (_error) {
+      cleanupRegex = null;
+    }
+  }
+  const stripTrailingWords = (value, words) => {
+    let next = String(value || "").trimEnd();
+    const sortedWords = Array.from(new Set(words.filter((word) => word !== ""))).sort((a, b) => b.length - a.length);
+    let changed = true;
+    while (changed && next) {
+      changed = false;
+      for (const word of sortedWords) {
+        if (next.endsWith(word)) {
+          next = next.slice(0, -word.length).trimEnd();
+          changed = true;
+          break;
+        }
+      }
+    }
+    return next;
+  };
+  const stripTrailingRegex = (value, pattern) => {
+    let next = String(value || "").trimEnd();
+    if (!pattern) return next;
+    let changed = true;
+    while (changed && next) {
+      changed = false;
+      const matches = Array.from(next.matchAll(pattern));
+      const trailing = matches.reverse().find((match) => match.index != null && match.index + match[0].length === next.length && match[0].length > 0);
+      if (trailing) {
+        next = next.slice(0, trailing.index).trimEnd();
+        changed = true;
+      }
+    }
+    return next;
+  };
+  const [protectedText, protectedUrls] = protectSegmentedUrls(normalized);
+  let cleaned = "";
+  segmentedProtectedCleanupChunks(protectedText).forEach(([chunk, protectedChunk]) => {
+    if (protectedChunk) {
+      cleaned += chunk;
+      return;
+    }
+    let next = chunk;
+    if (splitMode === "words") {
+      if (cleanupScope === "trailing") next = stripTrailingWords(next, cleanupWords);
+      else cleanupWords.forEach((word) => { if (word !== "") next = next.split(word).join(""); });
+    } else if (cleanupRegex) {
+      next = cleanupScope === "trailing" ? stripTrailingRegex(next, cleanupRegex) : next.replace(cleanupRegex, "");
+    }
+    cleaned += next;
+  });
+  return restoreSegmentedUrls(cleaned.trim(), protectedUrls);
+}
+
 function simulateSegmentedProactive(text, values) {
   let normalized = String(text || "").trim();
   if (!normalized) return { segments: [], status: "请输入一段主动消息示例。" };
   if (!values.enable_segmented_proactive_reply) {
     return { segments: [normalized], status: "主动分段未开启，真实发送会保持一整条。" };
+  }
+  const llmSegments = values.enable_llm_controlled_segmenting
+    ? splitLlmControlledPreview(normalized)
+    : [normalized];
+  if (
+    llmSegments.length === 1
+    && (values.enable_llm_controlled_segmenting || values.segmented_preview_preserve_fenced_marker)
+    && hasFencedLlmMarkerPreview(normalized)
+  ) {
+    const transformed = applySegmentedPreviewCommonTransforms(normalized, values);
+    return { segments: transformed ? [transformed] : [], status: "代码围栏中的分段标记仅作为正文保留，不参与分段。" };
+  }
+  if (values.enable_llm_controlled_segmenting && llmSegments.length > 1) {
+    if (!values.enable_segmented_plugin_rules) {
+      const transformed = llmSegments.map((item) => applySegmentedPreviewCommonTransforms(item, values)).filter(Boolean);
+      return { segments: transformed, status: `LLM 自主分段预计发送 ${transformed.length} 段；插件规则分段已关闭。` };
+    }
+    const maxSegments = Math.max(1, Number(values.segmented_proactive_max_segments || 3));
+    if (llmSegments.length >= maxSegments) {
+      const transformed = llmSegments.map((item) => applySegmentedPreviewCommonTransforms(item, values)).filter(Boolean);
+      return { segments: transformed, status: `LLM 自主分段预计发送 ${transformed.length} 段；已达到或超过插件规则上限，跳过插件规则分段。` };
+    }
+    const result = [...llmSegments];
+    let remaining = maxSegments - llmSegments.length;
+    const order = llmSegments.map((_, index) => index).sort((left, right) => (llmSegments[right].length - llmSegments[left].length) || (left - right));
+    order.forEach((index) => {
+      if (remaining <= 0) return;
+      const candidateValues = { ...values, enable_llm_controlled_segmenting: false, segmented_preview_preserve_fenced_marker: true, segmented_proactive_max_segments: remaining + 1 };
+      const candidate = simulateSegmentedProactive(llmSegments[index], candidateValues).segments || [];
+      if (candidate.length > 1 && candidate.length - 1 <= remaining) {
+        result[index] = candidate;
+        remaining -= candidate.length - 1;
+      }
+    });
+    result.forEach((item, index) => {
+      if (!Array.isArray(item)) result[index] = applySegmentedPreviewCommonTransforms(item, values);
+    });
+    const flattened = result.flat().filter((item) => String(item || "").trim());
+    return { segments: flattened, status: `LLM 自主分段预计发送 ${flattened.length} 段；插件规则最多补充分段 ${maxSegments - llmSegments.length} 次。` };
+  }
+  if (!values.enable_segmented_plugin_rules) {
+    const transformed = applySegmentedPreviewCommonTransforms(normalized, values);
+    return { segments: transformed ? [transformed] : [], status: "插件规则分段已关闭，当前示例没有有效的 LLM 分段标记。" };
   }
   let replacementCount = 0;
   if (values.enable_segmented_proactive_content_replacement) {
@@ -26099,6 +26479,7 @@ function simulateSegmentedProactive(text, values) {
       segments = merged;
     }
   }
+  segments = segments.map(segmentedStripGeneratedPunctuationMarkers).filter(Boolean);
   if (!segments.length || (segments.length <= 1 && !cleanupEnabled)) {
     return { segments: [normalized], status: "当前规则没有产生有效分段，真实发送会保持一整条。" };
   }
@@ -26400,6 +26781,7 @@ function updateSegmentedConfigVisibility(root = document) {
   const values = segmentedPreviewValues(root);
   const mode = String(values.segmented_proactive_split_mode || "regex");
   const cleanupEnabled = Boolean(values.enable_segmented_proactive_content_cleanup);
+  const pluginRulesEnabled = toBool(values.enable_segmented_plugin_rules);
   const intervalMethod = String(values.segmented_proactive_interval_method || "log");
   const independentProfiles = toBool(values.enable_segmented_proactive_chat_profiles);
   const privateEnabled = toBool(segmentedControlValue(root, "segmented_proactive_private_enabled"));
@@ -26412,6 +26794,8 @@ function updateSegmentedConfigVisibility(root = document) {
     segmented_proactive_threshold: !independentProfiles,
     segmented_proactive_min_segment_chars: !independentProfiles,
     segmented_proactive_max_segments: !independentProfiles,
+    enable_llm_controlled_segmenting: true,
+    enable_segmented_plugin_rules: true,
     segmented_proactive_send_as_forward: !independentProfiles,
     segmented_proactive_interval_method: !independentProfiles,
     segmented_proactive_interval_min: !independentProfiles && intervalMethod === "random",
@@ -26437,9 +26821,9 @@ function updateSegmentedConfigVisibility(root = document) {
     segmented_proactive_group_interval_min: independentProfiles && groupEnabled && groupIntervalMethod === "random",
     segmented_proactive_group_interval_max: independentProfiles && groupEnabled && groupIntervalMethod === "random",
     segmented_proactive_group_log_base: independentProfiles && groupEnabled && groupIntervalMethod === "log",
-    segmented_proactive_regex: mode === "regex",
-    segmented_proactive_match_width_variants: mode === "words",
-    segmented_proactive_split_words: mode === "words",
+    segmented_proactive_regex: pluginRulesEnabled && mode === "regex",
+    segmented_proactive_match_width_variants: pluginRulesEnabled && mode === "words",
+    segmented_proactive_split_words: pluginRulesEnabled && mode === "words",
     segmented_proactive_content_cleanup_scope: cleanupEnabled,
     segmented_proactive_content_cleanup_rule: cleanupEnabled && mode === "regex",
     segmented_proactive_content_cleanup_words: cleanupEnabled && mode === "words",
@@ -26472,7 +26856,7 @@ function bindSegmentedPreview(root = document) {
       });
     });
   });
-  const controls = scope.querySelectorAll('[name^="segmented_proactive_"], [name="reaction_expression_delivery_mode"], [name="enable_segmented_proactive_reply"], [name="enable_segmented_proactive_content_cleanup"], [name="enable_segmented_proactive_content_replacement"], [data-feature-param^="segmented_proactive_"], [data-feature-param="reaction_expression_delivery_mode"], [data-feature-param="enable_segmented_proactive_content_cleanup"], [data-feature-param="enable_segmented_proactive_content_replacement"], [data-feature-detail-toggle="enable_segmented_proactive_reply"]');
+  const controls = scope.querySelectorAll('[name^="segmented_proactive_"], [name="reaction_expression_delivery_mode"], [name="enable_segmented_proactive_reply"], [name="enable_llm_controlled_segmenting"], [name="enable_segmented_plugin_rules"], [name="enable_segmented_proactive_content_cleanup"], [name="enable_segmented_proactive_content_replacement"], [data-feature-param^="segmented_proactive_"], [data-feature-param="reaction_expression_delivery_mode"], [data-feature-param="enable_llm_controlled_segmenting"], [data-feature-param="enable_segmented_plugin_rules"], [data-feature-param="enable_segmented_proactive_content_cleanup"], [data-feature-param="enable_segmented_proactive_content_replacement"], [data-feature-detail-toggle="enable_segmented_proactive_reply"]');
   controls.forEach((control) => {
     if (control.dataset.segmentedConfigBound) return;
     control.dataset.segmentedConfigBound = "1";
@@ -27342,6 +27726,7 @@ function featureRelatedSettings(key) {
       tts_conversion_scope: "partial",
       tts_conversion_provider_id: "",
       tts_extra_prompt: "",
+      tts_trigger_keywords: "",
       tts_frequency_control_mode: "global",
       tts_constraint_mode: "weak",
       tts_session_min_interval_seconds: 120,
@@ -31515,6 +31900,7 @@ const ttsStrategyMeta = [
   { key: "tts_fishaudio_model", label: "Fish Audio 回退模型", type: "select", default: "auto", group: "content", options: [["auto", "自动识别"], ["s2.1-pro-free", "S2.1 Pro Free"], ["s2.1-pro", "S2.1 Pro"], ["s2-pro", "S2 Pro"], ["s1", "S1 旧版"]], hint: "仅当前语种没有专用 Provider 时使用；已绑定语种始终采用其 Provider 内的模型。" },
   { key: "tts_fishaudio_emotion_mode", label: "Fish Audio 情绪控制", type: "select", default: "balanced", group: "content", options: [["balanced", "自然平衡"], ["expressive", "更有表现力"], ["manual", "手动控制"]], hint: "自动情绪标签只送入 TTS，不会显示在聊天正文中。" },
   { key: "tts_extra_prompt", label: "TTS 补充规则", type: "textarea", default: "", group: "content", hint: "只填写人格或声线的额外要求；基础格式和语种规则会自动生成。" },
+  { key: "tts_trigger_keywords", label: "关键词触发 TTS", type: "textarea", default: "", group: "frequency", hint: "可选。用逗号、分号或换行分隔多个关键词；用户消息包含任一关键词时按明确语音请求处理并跳过概率抽签，但仍遵守会话冷却和安全降级。留空关闭。" },
   { key: "tts_frequency_control_mode", label: "频率控制", type: "select", default: "global", group: "frequency", options: [["global", "全局频控"], ["legacy", "旧版行为"]], hint: "全局频控统一约束快速标签和后处理路径。" },
   { key: "tts_constraint_mode", label: "约束强度", type: "select", default: "weak", group: "frequency", options: [["weak", "弱约束：提示词引导"], ["strong", "强约束：发送前拦截"]], hint: "弱约束保留模型决定权；强约束会在冷却或概率未命中时阻止语音。" },
   { key: "tts_session_min_interval_seconds", label: "会话最小间隔（秒）", type: "number", default: 90, min: 0, group: "frequency" },
@@ -33916,67 +34302,79 @@ function renderRealityTouchMobilePanel() {
   const port = Number(mobile.bound_port || mobile.port || 6322);
   const endpoint = `http://${clientHost}:${port}`;
   return `
-    <article id="reality-connect" class="exp-detail-card reality-mobile-card reality-workspace-card">
-      <div class="reality-touch-section-head">
-        <div><span>移动连接</span><h3>手机陪伴终端</h3></div>
-        <span class="reality-audio-backend ${mobile.running ? "ready" : "limited"}">${mobile.running ? "网关运行中" : (mobile.enabled ? "等待重启绑定" : "未启用")}</span>
+    <article id="reality-connect" class="rt2-sec" data-component="Mobile Connection">
+      <div class="rt2-sec-head">
+        <span class="rt2-sec-index">01</span>
+        <div class="rt2-sec-title"><span>移动连接</span><h3>手机陪伴终端</h3></div>
+        <span class="rt2-state ${mobile.running ? "ok" : (mobile.enabled ? "warn" : "idle")}">${mobile.running ? "网关运行中" : (mobile.enabled ? "等待重启绑定" : "未启用")}</span>
       </div>
-      <div class="reality-mobile-summary">
-        <div><span>终端地址</span><b>${escapeHtml(endpoint)}</b></div>
-        <div><span>网关版本</span><b>v${escapeHtml(mobile.gateway_version || "0.2.7")}</b></div>
-        <div><span>终端兼容 API</span><b>v${escapeHtml(mobile.api_version || "1.0")}</b></div>
-        <div><span>配对令牌</span><b>${mobile.pairing_token_configured ? "已配置" : "待生成"}</b></div>
-      </div>
-      <form class="reality-mobile-config" data-reality-mobile-config>
-        <label class="reality-enable-field">
-          <input type="checkbox" name="mobile_enabled" ${mobile.enabled ? "checked" : ""}>
-          <span><b>启用手机陪伴终端网关</b><small>保存后由现实触及扩展重新绑定独立移动端端口。</small></span>
-        </label>
-        <label><span>监听 / 组网地址</span><input name="mobile_host" value="${escapeHtml(serverHost)}" placeholder="例如 100.66.1.4"></label>
-        <label><span>端口</span><input name="mobile_port" type="number" min="1" max="65535" value="${Number(mobile.port || 6322)}"></label>
-        <label><span>公网访问地址（可选）</span><input name="mobile_public_base_url" type="url" value="${escapeHtml(mobile.public_base_url || "")}" placeholder="https://example.com/mobile"><small>反向代理或公网访问时用于生成手机房间链接。</small></label>
-        <label><span>允许配对的用户 ID</span><input name="mobile_allowed_user_id" value="${escapeHtml(mobile.allowed_user_id || "")}" placeholder="主要用户 ID"></label>
-        <label><span>会话有效期（小时）</span><input name="mobile_session_ttl_hours" type="number" min="1" max="720" value="${Number(mobile.session_ttl_hours || 168)}"></label>
-        <label><span>位置上下文有效期（秒）</span><input name="mobile_location_ttl_seconds" type="number" min="60" max="86400" value="${Number(mobile.location_ttl_seconds || 900)}"></label>
-        <label class="reality-enable-field">
-          <input type="checkbox" name="mobile_amap_reverse_geocode_enabled" ${mobile.amap_reverse_geocode_enabled ? "checked" : ""}>
-          <span><b>启用高德区域识别</b><small>将手机位置转换为城市/城区背景，用于通勤、天气和生活场景；不把精确地址交给陪伴模型。</small></span>
-        </label>
-        <label><span>高德 Web 服务 Key</span><input name="mobile_amap_api_key" type="password" autocomplete="new-password" placeholder="${mobile.amap_api_key_configured ? "已配置，留空保持原值" : "粘贴高德控制台生成的 Key"}"></label>
-        <div class="reality-mobile-inline-fields">
-          <label><span>区域缓存（秒）</span><input name="mobile_amap_cache_ttl_seconds" type="number" min="60" max="604800" step="60" value="${Number(mobile.amap_cache_ttl_seconds || 1800)}"></label>
-          <label><span>请求超时（秒）</span><input name="mobile_amap_request_timeout_seconds" type="number" min="1" max="20" step="1" value="${Number(mobile.amap_request_timeout_seconds || 5)}"></label>
+      <div class="rt2-sec-body">
+        <div class="rt2-kv">
+          <div><span>终端地址</span><b><code>${escapeHtml(endpoint)}</code></b></div>
+          <div><span>网关版本</span><b>v${escapeHtml(mobile.gateway_version || "0.2.7")}</b></div>
+          <div><span>终端兼容 API</span><b>v${escapeHtml(mobile.api_version || "1.0")}</b></div>
+          <div><span>配对令牌</span><b>${mobile.pairing_token_configured ? "已配置" : "待生成"}</b></div>
         </div>
-        <label class="reality-enable-field reality-mobile-proxy-field">
-          <input type="checkbox" name="mobile_proxy_rooms" ${mobile.proxy_rooms !== false ? "checked" : ""}>
-          <span><b>统一代理一起 / 游戏 / 协同房间</b><small>手机只访问移动网关，由网关转发页面、接口、媒体和 WebSocket；推荐保持开启。</small></span>
-        </label>
-        <label><span>新配对令牌（可选）</span><input name="mobile_pairing_token" type="password" autocomplete="new-password" placeholder="留空保留现有令牌"></label>
-        <button type="submit" class="primary">保存手机终端连接</button>
-      </form>
-      <div class="reality-mobile-methods">
-        <section>
-          <b>版本与协议</b>
-          <p>当前网关 v${escapeHtml(mobile.gateway_version || "0.2.7")}，手机陪伴终端兼容 API v${escapeHtml(mobile.api_version || "1.0")}。网关升级后建议重新打开连接。</p>
-        </section>
-        <section>
-          <b>怎么连接</b>
+        <form class="rt2-form" data-reality-mobile-config>
+          <fieldset class="rt2-group">
+            <legend>连接配置</legend>
+            <div class="rt2-switch-row">
+              <input type="checkbox" id="rt2-mobile-enabled" name="mobile_enabled" ${mobile.enabled ? "checked" : ""}>
+              <label class="rt2-switch" for="rt2-mobile-enabled"><span class="rt2-switch-track" aria-hidden="true"></span></label>
+              <label for="rt2-mobile-enabled"><b>启用手机陪伴终端网关</b><small>保存后由现实触及扩展重新绑定独立移动端端口。</small></label>
+            </div>
+            <div class="rt2-row">
+              <label><span>监听 / 组网地址</span><input name="mobile_host" value="${escapeHtml(serverHost)}" placeholder="例如 100.66.1.4"></label>
+              <label><span>端口</span><input name="mobile_port" type="number" min="1" max="65535" value="${Number(mobile.port || 6322)}"></label>
+              <label><span>公网访问地址（可选）</span><input name="mobile_public_base_url" type="url" value="${escapeHtml(mobile.public_base_url || "")}" placeholder="https://example.com/mobile"><small>反向代理或公网访问时用于生成手机房间链接。</small></label>
+              <label><span>允许配对的用户 ID</span><input name="mobile_allowed_user_id" value="${escapeHtml(mobile.allowed_user_id || "")}" placeholder="主要用户 ID"></label>
+            </div>
+            <div class="rt2-row cols2">
+              <label><span>会话有效期</span><input name="mobile_session_ttl_hours" type="number" min="1" max="720" value="${Number(mobile.session_ttl_hours || 168)}"><small>小时</small></label>
+              <label><span>位置上下文有效期</span><input name="mobile_location_ttl_seconds" type="number" min="60" max="86400" value="${Number(mobile.location_ttl_seconds || 900)}"><small>秒</small></label>
+            </div>
+            <div class="rt2-switch-row">
+              <input type="checkbox" id="rt2-proxy-rooms" name="mobile_proxy_rooms" ${mobile.proxy_rooms !== false ? "checked" : ""}>
+              <label class="rt2-switch" for="rt2-proxy-rooms"><span class="rt2-switch-track" aria-hidden="true"></span></label>
+              <label for="rt2-proxy-rooms"><b>统一代理一起 / 游戏 / 协同房间</b><small>手机只访问移动网关，由网关转发页面、接口、媒体和 WebSocket；推荐保持开启。</small></label>
+            </div>
+            <label><span>新配对令牌（可选）</span><input name="mobile_pairing_token" type="password" autocomplete="new-password" placeholder="留空保留现有令牌"></label>
+          </fieldset>
+          <fieldset class="rt2-group">
+            <legend>高德区域识别</legend>
+            <div class="rt2-switch-row">
+              <input type="checkbox" id="rt2-amap" name="mobile_amap_reverse_geocode_enabled" ${mobile.amap_reverse_geocode_enabled ? "checked" : ""}>
+              <label class="rt2-switch" for="rt2-amap"><span class="rt2-switch-track" aria-hidden="true"></span></label>
+              <label for="rt2-amap"><b>启用高德区域识别</b><small>将手机位置转换为城市/城区背景，用于通勤、天气和生活场景；不把精确地址交给陪伴模型。</small></label>
+            </div>
+            <div class="rt2-row">
+              <label><span>高德 Web 服务 Key</span><input name="mobile_amap_api_key" type="password" autocomplete="new-password" placeholder="${mobile.amap_api_key_configured ? "已配置，留空保持原值" : "粘贴高德控制台生成的 Key"}"></label>
+            </div>
+            <div class="rt2-row cols2">
+              <label><span>区域缓存（秒）</span><input name="mobile_amap_cache_ttl_seconds" type="number" min="60" max="604800" step="60" value="${Number(mobile.amap_cache_ttl_seconds || 1800)}"></label>
+              <label><span>请求超时（秒）</span><input name="mobile_amap_request_timeout_seconds" type="number" min="1" max="20" step="1" value="${Number(mobile.amap_request_timeout_seconds || 5)}"></label>
+            </div>
+          </fieldset>
+          <div class="rt2-actions"><button type="submit" class="primary">保存手机终端连接</button></div>
+        </form>
+        <div class="rt2-guide">
+          <h4><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>怎么连接</h4>
           <ul>
             <li><strong>同一局域网 / Tailscale、ZeroTier 等组网：</strong>手机填写 <code>http://电脑组网 IP:${port}</code>，不要填写 127.0.0.1、localhost 或 0.0.0.0。</li>
             <li><strong>跨网络或公网：</strong>给移动网关配置 HTTPS 反向代理或安全隧道，再把 HTTPS 地址填入终端；浏览器房间不要使用公网纯 HTTP。</li>
             <li><strong>仅本机测试：</strong>只在电脑本机访问 <code>http://127.0.0.1:${port}</code>，手机无法访问这个地址。</li>
           </ul>
-          <p class="reality-mobile-guide-line">保存配置后，在与 Bot 的私聊发送“现实触及 配对令牌”，再用令牌完成配对。</p>
-        </section>
-        <section class="reality-mobile-troubleshooting">
-          <b>一起功能一直连接中</b>
+          <p>保存配置后，在与 Bot 的私聊发送“现实触及 配对令牌”，再用令牌完成配对。</p>
+        </div>
+        <div class="rt2-guide trouble">
+          <h4><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 2.5 20h19L12 3z"/><path d="M12 10v4M12 17h.01"/></svg>一起功能一直连接中</h4>
           <ul>
             <li>确认上方“统一代理一起 / 游戏 / 协同房间”已开启。</li>
             <li>确认手机打开的是移动网关端口 <code>:${port}</code>，不是 Together 直连端口（常见为 <code>:6321</code>）。</li>
             <li>确认“一起”房间服务已启用、正在运行，并已配置实时共处对话模型。</li>
             <li>修改端口或代理模式后保存并重启现实触及（或重启 AstrBot），再重新打开房间链接。</li>
           </ul>
-        </section>
+        </div>
       </div>
     </article>
     ${renderRealityTouchMobileDataPanel()}
@@ -34004,60 +34402,67 @@ function renderRealityTouchMobileDataPanel() {
     no_recent_device_status: "手机尚未上报设备状态",
   }[reason] || fallback);
   const ageText = (value) => Number.isFinite(Number(value)) && Number(value) >= 0 ? `${Math.round(Number(value))} 秒前` : "时间未知";
-  const activityStatus = activity.available
-    ? `最近上报 ${ageText(activity.age_seconds)}`
-    : reasonLabel(activity.reason, "暂无活动摘要");
-  const telemetryStatus = telemetry.available
-    ? `最近上报 ${ageText(telemetry.age_seconds)}`
-    : reasonLabel(telemetry.reason, "暂无健康数据");
+  const activityStatus = activity.available ? `最近上报 ${ageText(activity.age_seconds)}` : reasonLabel(activity.reason, "暂无活动摘要");
+  const telemetryStatus = telemetry.available ? `最近上报 ${ageText(telemetry.age_seconds)}` : reasonLabel(telemetry.reason, "暂无健康数据");
   const measurementRows = (Array.isArray(telemetry.measurements) ? telemetry.measurements : []).slice(0, 8).map((item) => `
     <div><span>${escapeHtml(item.type || "测量")}</span><b>${escapeHtml(String(item.value ?? "-"))} ${escapeHtml(item.unit || "")}</b></div>
   `).join("");
   return `
-    <article id="reality-mobile-data" class="exp-detail-card reality-mobile-data-card reality-workspace-card">
-      <div class="reality-touch-section-head">
-        <div><span>手机数据</span><h3>终端上报能力</h3></div>
+    <article id="reality-mobile-data" class="rt2-sec" data-component="Mobile Data">
+      <div class="rt2-sec-head">
+        <span class="rt2-sec-index">02</span>
+        <div class="rt2-sec-title"><span>手机数据</span><h3>终端上报能力</h3></div>
         <button type="button" class="soft" data-reality-touch-refresh>刷新接收状态</button>
       </div>
-      <p class="reality-device-intro">这里显示手机网关实际收到的短期数据，不是“已打开开关”的假状态。选择用户后可看到最近上报时间、过期原因和当前摘要。</p>
-      <label class="reality-mobile-observation-user"><span>查看用户</span><select data-reality-mobile-observation-user>${observations.map((item) => `<option value="${escapeHtml(item.user_id || "")}" ${String(item.user_id) === String(selectedId) ? "selected" : ""}>${escapeHtml(item.label || item.user_id || "未命名用户")}</option>`).join("") || '<option value="">暂无已配对用户</option>'}</select></label>
-      <div class="reality-mobile-feedback-grid">
-        <section class="reality-mobile-feedback-card ${activity.available ? "is-positive" : "is-muted"}">
-          <div class="reality-capability-title"><b>手机活动摘要</b><span>${escapeHtml(activityStatus)}</span></div>
-          <strong>${activity.available ? escapeHtml(activity.app_label || activity.display_title || "其他应用") : "暂无可用摘要"}</strong>
-          <small>${activity.available ? `类别：${escapeHtml(activity.category || "other")} · ${ageText(activity.age_seconds)}` : escapeHtml(reasonLabel(activity.reason, "等待手机上报"))}</small>
-        </section>
-        <section class="reality-mobile-feedback-card ${telemetry.available ? "is-positive" : "is-muted"}">
-          <div class="reality-capability-title"><b>健康 / 身体数据</b><span>${escapeHtml(telemetryStatus)}</span></div>
-          <strong>${telemetry.available ? escapeHtml(telemetry.summary || "已收到结构化数据") : "暂无可用数据"}</strong>
-          <small>${telemetry.available ? `来源：${escapeHtml(telemetry.source || "手机端")} · ${ageText(telemetry.age_seconds)}` : escapeHtml(reasonLabel(telemetry.reason, "等待手机上报"))}</small>
-        </section>
-        <section class="reality-mobile-feedback-card ${device.online ? "is-positive" : "is-muted"}">
-          <div class="reality-capability-title"><b>手机连接反馈</b><span>${device.online ? "在线" : "离线或无状态"}</span></div>
-          <strong>${device.available ? `${escapeHtml(device.device_name || "Android 设备")} · ${device.battery_percent == null ? "电量未知" : `${Number(device.battery_percent)}%`}` : "暂无设备状态"}</strong>
-          <small>${device.available ? `${device.charging ? "充电中" : "未充电"} · 最近上报 ${ageText(device.age_seconds)}` : escapeHtml(reasonLabel(device.reason, "等待手机上报"))}</small>
-        </section>
-      </div>
-      ${measurementRows ? `<div class="reality-mobile-measurements"><h4>最近测量值</h4><div>${measurementRows}</div></div>` : ""}
-      <form class="reality-mobile-data-config" data-reality-mobile-data-config>
-        <div class="reality-mobile-capability-grid">
-          <label class="reality-enable-field">
-            <input type="checkbox" name="mobile_activity_enabled" ${mobile.activity_enabled === true ? "checked" : ""}>
-            <span><b>启用手机活动摘要</b><small>仅接收前台应用类别和脱敏名称，用于伪窥屏与陪伴上下文；不接收截图、窗口标题或消息内容。</small></span>
-          </label>
-          <label class="reality-mobile-ttl-field"><span>活动摘要有效期（秒）</span><input name="mobile_activity_ttl_seconds" type="number" min="60" max="86400" step="60" value="${Number(mobile.activity_ttl_seconds || 900)}"><small>过期后页面和模型都显示暂无可用摘要。</small></label>
-          <label class="reality-enable-field">
-            <input type="checkbox" name="mobile_telemetry_enabled" ${mobile.telemetry_enabled === true ? "checked" : ""}>
-            <span><b>接收健康 / 身体数据</b><small>只接收手机端主动上报的结构化数值和活动状态，不会自动读取手机健康数据。</small></span>
-          </label>
-          <label class="reality-mobile-ttl-field"><span>健康数据有效期（秒）</span><input name="mobile_telemetry_ttl_seconds" type="number" min="60" max="604800" step="60" value="${Number(mobile.telemetry_ttl_seconds || 3600)}"><small>过期后健康摘要会自动隐藏。</small></label>
-          <label class="reality-enable-field">
-            <input type="checkbox" name="mobile_screen_upload_enabled" ${mobile.screen_upload_enabled !== false ? "checked" : ""}>
-            <span><b>接收终端屏幕共享状态</b><small>只同步是否正在共享及连接状态，实际画面仍由屏幕扩展处理。</small></span>
-          </label>
+      <div class="rt2-sec-body">
+        <p class="rt2-intro">这里显示手机网关实际收到的短期数据，不是“已打开开关”的假状态。选择用户后可看到最近上报时间、过期原因和当前摘要。</p>
+        <label class="rt2-user-pick"><span>查看用户</span><select data-reality-mobile-observation-user>${observations.map((item) => `<option value="${escapeHtml(item.user_id || "")}" ${String(item.user_id) === String(selectedId) ? "selected" : ""}>${escapeHtml(item.label || item.user_id || "未命名用户")}</option>`).join("") || '<option value="">暂无已配对用户</option>'}</select></label>
+        <div class="rt2-fb-grid">
+          <section class="rt2-fb ${activity.available ? "pos" : "mut"}">
+            <div class="rt2-fb-head"><b>手机活动摘要</b><span>${escapeHtml(activityStatus)}</span></div>
+            <strong>${activity.available ? escapeHtml(activity.app_label || activity.display_title || "其他应用") : "暂无可用摘要"}</strong>
+            <small>${activity.available ? `类别：${escapeHtml(activity.category || "other")} · ${ageText(activity.age_seconds)}` : escapeHtml(reasonLabel(activity.reason, "等待手机上报"))}</small>
+          </section>
+          <section class="rt2-fb ${telemetry.available ? "pos" : "mut"}">
+            <div class="rt2-fb-head"><b>健康 / 身体数据</b><span>${escapeHtml(telemetryStatus)}</span></div>
+            <strong>${telemetry.available ? escapeHtml(telemetry.summary || "已收到结构化数据") : "暂无可用数据"}</strong>
+            <small>${telemetry.available ? `来源：${escapeHtml(telemetry.source || "手机端")} · ${ageText(telemetry.age_seconds)}` : escapeHtml(reasonLabel(telemetry.reason, "等待手机上报"))}</small>
+          </section>
+          <section class="rt2-fb ${device.online ? "pos" : "mut"}">
+            <div class="rt2-fb-head"><b>手机连接反馈</b><span>${device.online ? "在线" : "离线或无状态"}</span></div>
+            <strong>${device.available ? `${escapeHtml(device.device_name || "Android 设备")} · ${device.battery_percent == null ? "电量未知" : `${Number(device.battery_percent)}%`}` : "暂无设备状态"}</strong>
+            <small>${device.available ? `${device.charging ? "充电中" : "未充电"} · 最近上报 ${ageText(device.age_seconds)}` : escapeHtml(reasonLabel(device.reason, "等待手机上报"))}</small>
+          </section>
         </div>
-        <button type="submit" class="primary">保存手机数据设置</button>
-      </form>
+        ${measurementRows ? `<div class="rt2-measures"><h4>最近测量值</h4><div>${measurementRows}</div></div>` : ""}
+        <form class="rt2-form" data-reality-mobile-data-config>
+          <fieldset class="rt2-group">
+            <legend>接收策略</legend>
+            <div class="rt2-row">
+              <div class="rt2-switch-row">
+                <input type="checkbox" id="rt2-activity" name="mobile_activity_enabled" ${mobile.activity_enabled === true ? "checked" : ""}>
+                <label class="rt2-switch" for="rt2-activity"><span class="rt2-switch-track" aria-hidden="true"></span></label>
+                <label for="rt2-activity"><b>启用手机活动摘要</b><small>仅接收前台应用类别和脱敏名称，用于伪窥屏与陪伴上下文；不接收截图、窗口标题或消息内容。</small></label>
+              </div>
+              <div class="rt2-switch-row">
+                <input type="checkbox" id="rt2-telemetry" name="mobile_telemetry_enabled" ${mobile.telemetry_enabled === true ? "checked" : ""}>
+                <label class="rt2-switch" for="rt2-telemetry"><span class="rt2-switch-track" aria-hidden="true"></span></label>
+                <label for="rt2-telemetry"><b>接收健康 / 身体数据</b><small>只接收手机端主动上报的结构化数值和活动状态，不会自动读取手机健康数据。</small></label>
+              </div>
+            </div>
+            <div class="rt2-row cols2">
+              <label><span>活动摘要有效期（秒）</span><input name="mobile_activity_ttl_seconds" type="number" min="60" max="86400" step="60" value="${Number(mobile.activity_ttl_seconds || 900)}"><small>过期后页面和模型都显示暂无可用摘要。</small></label>
+              <label><span>健康数据有效期（秒）</span><input name="mobile_telemetry_ttl_seconds" type="number" min="60" max="604800" step="60" value="${Number(mobile.telemetry_ttl_seconds || 3600)}"><small>过期后健康摘要会自动隐藏。</small></label>
+            </div>
+            <div class="rt2-switch-row">
+              <input type="checkbox" id="rt2-screen-upload" name="mobile_screen_upload_enabled" ${mobile.screen_upload_enabled !== false ? "checked" : ""}>
+              <label class="rt2-switch" for="rt2-screen-upload"><span class="rt2-switch-track" aria-hidden="true"></span></label>
+              <label for="rt2-screen-upload"><b>接收终端屏幕共享状态</b><small>只同步是否正在共享及连接状态，实际画面仍由屏幕扩展处理。</small></label>
+            </div>
+          </fieldset>
+          <div class="rt2-actions"><button type="submit" class="primary">保存手机数据设置</button></div>
+        </form>
+      </div>
     </article>
   `;
 }
@@ -34081,50 +34486,97 @@ function renderRealityTouchHomeHealthPanel() {
   const userOptions = Array.from(userMap.values()).map((item) => `<option value="${escapeHtml(item.user_id || "")}" ${String(item.user_id) === String(selectedId) ? "selected" : ""}>${escapeHtml(item.label || item.user_id || "未命名用户")}</option>`).join("");
   const actionResult = data.action_result && typeof data.action_result === "object" ? data.action_result : null;
   const mihome = data.mihome && typeof data.mihome === "object" ? data.mihome : {};
-  const mihomeAvailable = mihome.available === true;
+  const mihomeAvailable = mihome.available === true || (mihome.available !== false && ["auth", "login", "devices", "mappings", "tool_settings"].some((key) => Object.prototype.hasOwnProperty.call(mihome, key)));
   const mihomeAuth = mihome.auth && typeof mihome.auth === "object" ? mihome.auth : {};
   const mihomeLogin = mihome.login && typeof mihome.login === "object" ? mihome.login : {};
+  const mihomeLoginDetail = String(
+    mihomeLogin.detail || (mihomeLogin.status === "error" ? mihomeAuth.last_login_error : "") || "",
+  ).trim();
+  const mihomeArc4Failure = /(?:ARC4|pycryptodome)/i.test(mihomeLoginDetail);
   const mihomeMappings = Array.isArray(mihome.mappings) ? mihome.mappings : [];
   const mihomeDevices = Array.isArray(mihome.devices) ? mihome.devices.filter((item) => item && item.configured && Array.isArray(item.aliases) && item.aliases.length) : [];
-  const mihomeDeviceRows = mihomeDevices.slice(0, 24).map((item) => item.aliases.map((alias) => `<div class="reality-mihome-device"><span>${escapeHtml(alias)}<small>${escapeHtml(item.name || item.model || item.did || "米家设备")}</small></span><button type="button" class="soft" data-mihome-power="${escapeHtml(alias)}" data-mihome-power-value="true">开</button><button type="button" class="soft" data-mihome-power="${escapeHtml(alias)}" data-mihome-power-value="false">关</button></div>`).join("")).join("");
+  const mihomeDeviceRows = mihomeDevices.slice(0, 24).map((item) => item.aliases.map((alias) => `<div class="rt2-mi-device"><span><b>${escapeHtml(alias)}</b><small>${escapeHtml(item.name || item.model || item.did || "米家设备")}</small></span><button type="button" class="soft" data-mihome-power="${escapeHtml(alias)}" data-mihome-power-value="true">开</button><button type="button" class="soft" data-mihome-power="${escapeHtml(alias)}" data-mihome-power-value="false">关</button></div>`).join("")).join("");
   return `
-    <article id="reality-home-health" class="exp-detail-card reality-touch-card reality-workspace-card">
-      <div class="reality-touch-section-head">
-        <div><span>独立模块</span><h3>家居控制</h3></div>
-        <span class="reality-audio-backend ${home.available ? "ready" : "limited"}">${home.available ? "已配置" : "未配置"}</span>
+    <article id="reality-home" class="rt2-sec" data-component="Home Control">
+      <span id="reality-home-health" class="rt2-anchor-alias" aria-hidden="true"></span>
+      <div class="rt2-sec-head">
+        <span class="rt2-sec-index">03</span>
+        <div class="rt2-sec-title"><span>独立模块</span><h3>家居控制</h3></div>
+        <span class="rt2-state ${home.available ? "ok" : "idle"}">${home.available ? "已配置" : "未配置"}</span>
       </div>
-      <p class="reality-device-intro">家居控制与健康数据分开管理。家居模块只保存服务地址和令牌，未配置时不会发起设备请求。</p>
-      <form class="reality-home-config" data-reality-home-config>
-        <label class="reality-enable-field"><input type="checkbox" name="home_enabled" ${home.enabled ? "checked" : ""}><span><b>启用家居模块</b><small>支持 Home Assistant REST 兼容服务；米家可先通过 Home Assistant 暴露。</small></span></label>
-        <label><span>服务地址</span><input name="home_base_url" value="${escapeHtml(home.base_url || "")}" placeholder="http://127.0.0.1:8123"></label>
-        <label><span>访问令牌</span><input name="home_access_token" type="password" autocomplete="new-password" placeholder="${home.access_token_configured ? "已配置，留空保持" : "粘贴长期访问令牌"}"></label>
-        <div class="reality-mobile-inline-fields"><label><span>默认区域</span><input name="home_default_area" value="${escapeHtml(home.default_area || "")}" placeholder="客厅"></label><label><span>请求超时（秒）</span><input name="home_request_timeout_seconds" type="number" min="1" max="30" value="${Number(home.request_timeout_seconds || 5)}"></label></div>
-        <button type="submit" class="primary">保存家居配置</button>
-      </form>
-      <section id="reality-mihome" class="reality-mihome-panel">
-        <div class="reality-touch-section-head"><div><span>米家联动</span><h3>米家扫码与设备控制</h3></div><span class="reality-audio-backend ${mihomeAuth.logged_in ? "ready" : "limited"}">${mihomeAuth.logged_in ? "已登录" : "未登录"}</span></div>
-        <p class="reality-device-intro">扫码登录由米家插件完成，凭证仍由米家插件保管；这里仅调用已配置别名的设备。</p>
-        <div class="reality-mihome-actions"><button type="button" class="primary" data-mihome-login ${mihomeAvailable ? "" : "disabled"}>${mihomeAvailable ? (mihomeAuth.logged_in ? "已登录" : "扫码登录米家") : "未安装米家插件"}</button><button type="button" class="soft" data-mihome-sync ${mihomeAvailable && mihomeAuth.logged_in ? "" : "disabled"}>同步设备</button><button type="button" class="soft danger" data-mihome-logout ${mihomeAvailable && mihomeAuth.logged_in ? "" : "disabled"}>退出米家</button></div>
-        ${mihomeLogin.qr_image ? `<div class="reality-mihome-qr"><img alt="米家登录二维码" src="${escapeHtml(mihomeLogin.qr_image)}"><span>${escapeHtml(mihomeLogin.message || "请使用米家或小米账号扫一扫")}</span></div>` : mihomeLogin.message && mihomeLogin.status !== "idle" ? `<div class="reality-device-status"><b>${escapeHtml(mihomeLogin.message)}</b></div>` : ""}
-        <div class="reality-mihome-devices">${mihomeDeviceRows || `<small>${mihomeAvailable ? (mihomeAuth.logged_in ? "请先同步设备并配置设备别名" : "登录后可在此扫码登录米家") : "现实触及内置米家运行时暂不可用"}</small>`}</div>
-      </section>
-      <section class="reality-mihome-mapping-panel">
-        <div class="reality-touch-section-head"><div><span>米家配置</span><h3>设备别名与控制白名单</h3></div></div>
-        <p class="reality-device-intro">主陪伴插件可以直接管理设备别名；账号凭证仍由现实触及内置米家运行时保管。</p>
-        <div class="reality-mihome-mapping-list" data-mihome-mapping-list>${mihomeMappings.length ? mihomeMappings.map((item) => `<div class="reality-mihome-mapping-row"><input data-mihome-alias value="${escapeHtml(item.alias || "")}" placeholder="客厅灯"><input data-mihome-did value="${escapeHtml(item.did || "")}" placeholder="设备 DID"><button type="button" class="soft danger" data-mihome-remove-mapping>移除</button></div>`).join("") : ""}</div>
-        <div class="reality-mihome-mapping-actions"><button type="button" class="soft" data-mihome-add-mapping>新增设备</button><button type="button" class="primary" data-mihome-save-mappings ${mihomeAvailable ? "" : "disabled"}>保存设备映射</button></div>
-      </section>
-      <form class="reality-home-health-action" data-reality-home-action>
-        <label><span>请求用户</span><select name="home_user_id">${userOptions || '<option value="">暂无可用用户</option>'}</select></label>
-        <label class="reality-home-health-request"><span>家居请求</span><textarea name="home_request" rows="2" maxlength="500" placeholder="例如：打开客厅灯"></textarea></label>
-        <button type="submit" class="primary" ${userOptions ? "" : "disabled"}>提交请求</button>
-      </form>
-      <div class="reality-home-health-result ${actionResult ? "has-result" : ""}">
-        <b>${actionResult ? escapeHtml(actionResult.summary || actionResult.message || actionResult.reason || "请求已返回") : "尚未提交请求"}</b>
-        <small>家居控制只处理明确的打开或关闭请求；复杂场景请在家居服务中配置。</small>
+      <div class="rt2-sec-body">
+        <p class="rt2-intro">家居控制与健康数据分开管理。家居模块只保存服务地址和令牌，未配置时不会发起设备请求。</p>
+        <form class="rt2-form" data-reality-home-config>
+          <fieldset class="rt2-group">
+            <legend>Home Assistant 接入</legend>
+            <div class="rt2-switch-row">
+              <input type="checkbox" id="rt2-home-enabled" name="home_enabled" ${home.enabled ? "checked" : ""}>
+              <label class="rt2-switch" for="rt2-home-enabled"><span class="rt2-switch-track" aria-hidden="true"></span></label>
+              <label for="rt2-home-enabled"><b>启用家居模块</b><small>支持 Home Assistant REST 兼容服务；米家可先通过 Home Assistant 暴露。</small></label>
+            </div>
+            <div class="rt2-row">
+              <label><span>服务地址</span><input name="home_base_url" value="${escapeHtml(home.base_url || "")}" placeholder="http://127.0.0.1:8123"></label>
+              <label><span>访问令牌</span><input name="home_access_token" type="password" autocomplete="new-password" placeholder="${home.access_token_configured ? "已配置，留空保持" : "粘贴长期访问令牌"}"></label>
+            </div>
+            <div class="rt2-row cols2">
+              <label><span>默认区域</span><input name="home_default_area" value="${escapeHtml(home.default_area || "")}" placeholder="客厅"></label>
+              <label><span>请求超时（秒）</span><input name="home_request_timeout_seconds" type="number" min="1" max="30" value="${Number(home.request_timeout_seconds || 5)}"></label>
+            </div>
+          </fieldset>
+          <div class="rt2-actions"><button type="submit" class="primary">保存家居配置</button></div>
+        </form>
+        <section id="reality-mihome" class="rt2-nested">
+          <div class="rt2-nested-head">
+            <div><span>米家联动</span><h4>米家扫码与设备控制</h4></div>
+            <span class="rt2-state ${mihomeAuth.logged_in ? "ok" : "idle"}">${mihomeAuth.logged_in ? "已登录" : "未登录"}</span>
+          </div>
+          <p class="rt2-intro">扫码登录由现实触及拓展插件完成，凭证由该拓展保管；陪伴插件只显示结果并调用已配置别名的设备。</p>
+          <div class="rt2-mi-actions"><button type="button" class="primary" data-mihome-login ${mihomeAvailable ? "" : "disabled"}>${mihomeAvailable ? (mihomeAuth.logged_in ? "已登录" : "扫码登录米家") : "现实触及运行时不可用"}</button><button type="button" class="soft" data-mihome-sync ${mihomeAvailable && mihomeAuth.logged_in ? "" : "disabled"}>同步设备</button><button type="button" class="soft danger" data-mihome-logout ${mihomeAvailable && mihomeAuth.logged_in ? "" : "disabled"}>退出米家</button></div>
+          ${mihomeLogin.qr_image ? `<div class="rt2-mi-qr"><img alt="米家登录二维码" src="${escapeHtml(mihomeLogin.qr_image)}"><span>${escapeHtml(mihomeLogin.message || "请使用米家或小米账号扫一扫")}</span></div>` : mihomeLogin.message && mihomeLogin.status !== "idle" ? `<div class="rt2-result"><b>${escapeHtml(mihomeLogin.message)}</b></div>` : ""}
+          ${mihomeLoginDetail ? `<div class="rt2-result ${mihomeLogin.status === "error" ? "err" : ""}"><b>${escapeHtml(mihomeLoginDetail)}</b>${mihomeArc4Failure ? "<small>请在 AstrBot 当前使用的 Python 环境中确认 pycryptodome==3.23.0，并重启现实触及拓展。</small>" : ""}</div>` : ""}
+          <div class="rt2-mi-devices">${mihomeDeviceRows || `<small>${mihomeAvailable ? (mihomeAuth.logged_in ? "请先同步设备并配置设备别名" : "点击扫码登录米家") : "现实触及拓展尚未准备好米家运行时"}</small>`}</div>
+        </section>
+        <section class="rt2-nested">
+          <div class="rt2-nested-head"><div><span>米家配置</span><h4>设备别名与控制白名单</h4></div></div>
+          <p class="rt2-intro">账号凭证和登录进程由现实触及拓展插件保管；这里仅管理陪伴侧可调用的设备映射。</p>
+          <div class="rt2-mi-mapping-list" data-mihome-mapping-list>${mihomeMappings.length ? mihomeMappings.map((item) => `<div class="rt2-mi-mapping-row"><input data-mihome-alias value="${escapeHtml(item.alias || "")}" placeholder="客厅灯" aria-label="设备别名"><input data-mihome-did value="${escapeHtml(item.did || "")}" placeholder="设备 DID" aria-label="设备 DID"><button type="button" class="soft danger" data-mihome-remove-mapping>移除</button></div>`).join("") : ""}</div>
+          <div class="rt2-actions"><button type="button" class="soft" data-mihome-add-mapping>新增设备</button><button type="button" class="primary" data-mihome-save-mappings ${mihomeAvailable ? "" : "disabled"}>保存设备映射</button></div>
+        </section>
+        <form class="rt2-form" data-reality-home-action>
+          <fieldset class="rt2-group">
+            <legend>家居请求测试</legend>
+            <div class="rt2-row">
+              <label><span>请求用户</span><select name="home_user_id">${userOptions || '<option value="">暂无可用用户</option>'}</select></label>
+              <label><span>家居请求</span><textarea name="home_request" rows="2" maxlength="500" placeholder="例如：打开客厅灯"></textarea></label>
+            </div>
+          </fieldset>
+          <div class="rt2-actions"><button type="submit" class="primary" ${userOptions ? "" : "disabled"}>提交请求</button></div>
+        </form>
+        <div class="rt2-result ${actionResult ? "has" : ""}">
+          <b>${actionResult ? escapeHtml(actionResult.summary || actionResult.message || actionResult.reason || "请求已返回") : "尚未提交请求"}</b>
+          <small>家居控制只处理明确的打开或关闭请求；复杂场景请在家居服务中配置。</small>
+        </div>
       </div>
-      <div id="reality-health" class="reality-touch-section-head"><div><span>独立模块</span><h3>健康数据接收</h3></div><span class="reality-audio-backend ${health.enabled ? "ready" : "limited"}">${health.enabled ? "已开启" : "未开启"}</span></div>
-      <form class="reality-health-config" data-reality-health-config><label class="reality-enable-field"><input type="checkbox" name="health_enabled" ${health.enabled ? "checked" : ""}><span><b>接收健康数据</b><small>只接收手机端主动上报的结构化数据，不读取手机健康应用。</small></span></label><label><span>数据有效期（秒）</span><input name="health_ttl_seconds" type="number" min="60" max="604800" step="60" value="${Number(health.ttl_seconds || 3600)}"></label><button type="submit" class="primary">保存健康配置</button></form>
+    </article>
+    <article id="reality-health" class="rt2-sec" data-component="Health Data">
+      <div class="rt2-sec-head">
+        <span class="rt2-sec-index">04</span>
+        <div class="rt2-sec-title"><span>独立模块</span><h3>健康数据接收</h3></div>
+        <span class="rt2-state ${health.enabled ? "ok" : "idle"}">${health.enabled ? "已开启" : "未开启"}</span>
+      </div>
+      <div class="rt2-sec-body">
+        <form class="rt2-form" data-reality-health-config>
+          <div class="rt2-switch-row">
+            <input type="checkbox" id="rt2-health-enabled" name="health_enabled" ${health.enabled ? "checked" : ""}>
+            <label class="rt2-switch" for="rt2-health-enabled"><span class="rt2-switch-track" aria-hidden="true"></span></label>
+            <label for="rt2-health-enabled"><b>接收健康数据</b><small>只接收手机端主动上报的结构化数据，不读取手机健康应用。</small></label>
+          </div>
+          <div class="rt2-row">
+            <label><span>数据有效期（秒）</span><input name="health_ttl_seconds" type="number" min="60" max="604800" step="60" value="${Number(health.ttl_seconds || 3600)}"></label>
+          </div>
+          <div class="rt2-actions"><button type="submit" class="primary">保存健康配置</button></div>
+        </form>
+      </div>
     </article>
   `;
 }
@@ -34137,67 +34589,135 @@ function renderRealityTouchPage() {
   const enabled = Boolean(data?.global_enabled ?? status.enabled);
   const canToggle = Boolean(data && !state.realityTouchLoading && !state.realityTouchError);
   const counts = data?.counts || {};
+  const mobileRunning = Boolean(data?.configuration?.mobile?.running);
+  const pendingReminders = Number(counts.scheduled || 0) + Number(counts.custom_scheduled || 0);
   root.innerHTML = `
-    <div class="reality-touch-page ${enabled ? "on" : "off"}">
-      <header class="reality-page-head">
-        <div class="reality-page-head-copy">
-          <span class="module-badge">陪伴扩展</span>
-          <h2>现实触及</h2>
+    <div class="rt2-page ${enabled ? "on" : "off"}">
+      <header class="rt2-hero" data-component="Hero Header">
+        <span class="module-badge rt2-badge"><i></i>陪伴扩展</span>
+        <div class="rt2-hero-copy">
+          <h1>现实触及<small>REALITY TOUCH</small></h1>
           <p>集中管理手机终端、电脑设备、用户授权与现实提醒。能力实现和授权数据仍由“我会来到你身边”维护。</p>
         </div>
-        <div class="reality-page-actions">
-          <label class="feature-detail-toggle reality-global-toggle">
+        <div class="rt2-hero-actions">
+          <label class="rt2-global-toggle reality-global-toggle">
             <input type="checkbox" data-reality-global-toggle ${enabled ? "checked" : ""} ${canToggle ? "" : "disabled"}>
-            <span class="feature-toggle-visual"></span>
+            <span class="rt2-switch-track lg" aria-hidden="true"></span>
             <b>${canToggle ? (enabled ? "已开启" : "未开启") : "读取中"}</b>
           </label>
-          <button type="button" data-reality-touch-refresh>${state.realityTouchLoading ? "正在刷新" : "刷新状态"}</button>
+          <button type="button" class="soft" data-reality-touch-refresh>${state.realityTouchLoading ? "正在刷新" : "刷新状态"}</button>
         </div>
       </header>
-      <div class="reality-page-status-grid">
-        <article class="${enabled ? "is-positive" : "is-muted"}"><span>扩展状态</span><b>${enabled ? "已启用" : "已安装 · 未启用"}</b><small>${status.available === false ? "当前不可用" : "已连接陪伴面板"}</small></article>
-        <article class="${data?.configuration?.mobile?.running ? "is-positive" : "is-muted"}"><span>手机终端</span><b>${data?.configuration?.mobile?.running ? "已连接网关" : (data?.configuration?.mobile?.enabled ? "等待绑定" : "未启用")}</b><small>${Number(data?.configuration?.mobile?.active_sessions || 0)} 个活动会话</small></article>
-        <article class="is-info"><span>现实授权</span><b>${Number(counts.consented || 0)} 人</b><small>摄像头授权 ${Number(counts.camera_consented || 0)} 人</small></article>
-        <article class="${Number(counts.scheduled || 0) + Number(counts.custom_scheduled || 0) ? "is-warm" : "is-muted"}"><span>待执行提醒</span><b>${Number(counts.scheduled || 0) + Number(counts.custom_scheduled || 0)}</b><small>官方任务与计划场景</small></article>
+      <div class="rt2-overview" data-component="Status Overview">
+        <article class="rt2-stat ${enabled ? "ok" : "idle"}"><span class="rt2-dot"></span><span>扩展状态</span><b>${enabled ? "已启用" : "已安装 · 未启用"}</b><small>${status.available === false ? "当前不可用" : "已连接陪伴面板"}</small></article>
+        <article class="rt2-stat ${mobileRunning ? "ok" : "idle"}"><span class="rt2-dot"></span><span>手机终端</span><b>${mobileRunning ? "已连接网关" : (data?.configuration?.mobile?.enabled ? "等待绑定" : "未启用")}</b><small>${Number(data?.configuration?.mobile?.active_sessions || 0)} 个活动会话</small></article>
+        <article class="rt2-stat info"><span class="rt2-dot"></span><span>现实授权</span><b>${Number(counts.consented || 0)} 人</b><small>摄像头授权 ${Number(counts.camera_consented || 0)} 人</small></article>
+        <article class="rt2-stat ${pendingReminders ? "warn" : "idle"}"><span class="rt2-dot"></span><span>待执行提醒</span><b>${pendingReminders}</b><small>官方任务与计划场景</small></article>
       </div>
-      <form class="reality-global-config" data-reality-global-config>
-        <div class="reality-touch-section-head"><div><span>基础配置</span><h3>现实触及运行参数</h3></div></div>
-        <div class="reality-mobile-inline-fields">
+      <form class="rt2-base" data-reality-global-config>
+        <div class="rt2-base-head"><span>基础配置</span><h3>现实触及运行参数</h3></div>
+        <div class="rt2-row">
           <label><span>视觉模型 Provider ID</span><input name="vision_provider_id" value="${escapeHtml(data?.configuration?.vision_provider_id || "")}" placeholder="留空则只使用本地画面信息"></label>
           <label><span>提醒时区</span><input name="timezone" value="${escapeHtml(data?.configuration?.timezone || "Asia/Shanghai")}" placeholder="Asia/Shanghai"></label>
-          <label><span>默认播放音量</span><input name="audio_default_playback_volume" type="number" min="0" max="100" value="${Number(data?.configuration?.audio_default_playback_volume ?? 35)}"></label>
+          <label><span>默认播放音量（0-100）</span><input name="audio_default_playback_volume" type="number" min="0" max="100" value="${Number(data?.configuration?.audio_default_playback_volume ?? 35)}"></label>
         </div>
         <label><span>现实触及授权用户 ID</span><textarea name="authorized_user_ids" rows="2" placeholder="每行一个用户 ID">${escapeHtml((data?.configuration?.authorized_user_ids || []).join("\n"))}</textarea><small>仅限制可配置现实触及的用户，不替代用户本人对音频或摄像头的知情确认。</small></label>
-        <button type="submit" class="primary">保存基础配置</button>
+        <div class="rt2-actions"><button type="submit" class="primary">保存基础配置</button></div>
       </form>
-      <nav class="reality-section-nav" aria-label="现实触及页面分区">
-        <a href="#reality-connect"><span>01</span>手机连接</a>
-        <a href="#reality-mobile-data"><span>02</span>手机数据</a>
-        <a href="#reality-home-health"><span>03</span>家居控制</a>
-        <a href="#reality-health"><span>04</span>健康数据</a>
-        <a href="#reality-mihome"><span>05</span>米家联动</a>
-        <a href="#reality-audio"><span>06</span>本机音频</a>
-        <a href="#reality-camera"><span>07</span>本机摄像头</a>
-        <a href="#reality-automation"><span>08</span>用户与提醒</a>
-        <a href="#reality-runtime"><span>09</span>运行状态</a>
+      <nav class="rt2-nav" aria-label="现实触及页面分区" data-component="Section Nav">
+        <span class="rt2-nav-cap">页面分区</span>
+        <a href="#reality-connect" data-rt2-nav="reality-connect"><i>01</i>手机连接</a>
+        <a href="#reality-mobile-data" data-rt2-nav="reality-mobile-data"><i>02</i>手机数据</a>
+        <a href="#reality-home-health" data-rt2-nav="reality-home"><i>03</i>家居控制</a>
+        <a href="#reality-health" data-rt2-nav="reality-health"><i>04</i>健康数据</a>
+        <a href="#reality-mihome" data-rt2-nav="reality-mihome"><i>05</i>米家联动</a>
+        <a href="#reality-audio" data-rt2-nav="reality-audio"><i>06</i>本机音频</a>
+        <a href="#reality-camera" data-rt2-nav="reality-camera"><i>07</i>本机摄像头</a>
+        <a href="#reality-automation" data-rt2-nav="reality-automation"><i>08</i>用户与提醒</a>
+        <a href="#reality-runtime" data-rt2-nav="reality-runtime"><i>09</i>运行状态</a>
+        <p class="rt2-nav-foot">保存后由现实触及扩展即时生效，无需重启面板。</p>
       </nav>
-      <div class="reality-console-layout">
-        <main class="reality-console-main">
+      <div class="rt2-shell">
+        <main class="rt2-main">
           ${renderRealityTouchMobilePanel()}
           ${renderRealityTouchHomeHealthPanel()}
           ${renderRealityTouchDevicePanel()}
           ${renderRealityTouchSettings()}
         </main>
-        <aside class="reality-console-aside" aria-label="现实触及运行摘要">
+        <aside class="rt2-aside" aria-label="现实触及运行摘要">
           ${renderRealityTouchRuntime()}
         </aside>
       </div>
     </div>
   `;
   bindRealityTouchActions(root);
+  bindRealityTouchPageMotion(root);
   if (!state.realityTouch && !state.realityTouchLoading && realityCompanionInstalled()) {
     loadRealityTouch().catch((error) => showToast(`读取现实触及状态失败：${error.message}`, "error"));
   }
+}
+
+let rt2MotionTeardown = null;
+
+function bindRealityTouchPageMotion(root) {
+  // 清理上一次渲染留下的滚动监听与观察器，避免重渲染后监听器不断累积
+  if (typeof rt2MotionTeardown === "function") {
+    rt2MotionTeardown();
+    rt2MotionTeardown = null;
+  }
+  // 入场动画只在首次挂载播放；后续重渲染直接可见，避免每次保存/轮询整页闪烁淡入
+  const firstMount = root.dataset.rt2MotionMounted !== "1";
+  if (firstMount && window.IntersectionObserver) {
+    root.dataset.rt2MotionMounted = "1";
+    root.classList.add("anim");
+    const revealEls = root.querySelectorAll(".rt2-sec, .rt2-run-card, .rt2-fb");
+    const io = new IntersectionObserver((entries) => {
+      entries.forEach((entry) => {
+        if (entry.isIntersecting) {
+          entry.target.classList.add("rt2-in");
+          io.unobserve(entry.target);
+        }
+      });
+    }, { rootMargin: "0px 0px -6% 0px", threshold: 0.05 });
+    revealEls.forEach((el) => io.observe(el));
+    rt2MotionTeardown = () => io.disconnect();
+  } else {
+    root.classList.remove("anim");
+  }
+  const navLinks = Array.from(root.querySelectorAll("[data-rt2-nav]"));
+  const navTargets = navLinks
+    .map((link) => root.querySelector(`#${CSS.escape(link.dataset.rt2Nav || "")}`))
+    .filter(Boolean);
+  if (!navLinks.length) return;
+  let navActive = false;
+  const onScroll = () => {
+    if (navActive) return;
+    navActive = true;
+    requestAnimationFrame(() => {
+      navActive = false;
+      if (!document.body.contains(root) || root.offsetParent === null) return;
+      const probe = window.scrollY + window.innerHeight * 0.3;
+      const pageRect = root.getBoundingClientRect();
+      const base = window.scrollY - pageRect.top;
+      let activeId = navTargets.length ? navTargets[0].id : "";
+      navTargets.forEach((target) => {
+        const offset = base + target.offsetTop;
+        if (offset <= probe) activeId = target.id;
+      });
+      navLinks.forEach((link) => {
+        if (document.body.contains(link)) {
+          link.classList.toggle("active", (link.dataset.rt2Nav || "") === activeId);
+        }
+      });
+    });
+  };
+  window.addEventListener("scroll", onScroll, { passive: true });
+  const prevTeardown = rt2MotionTeardown;
+  rt2MotionTeardown = () => {
+    if (typeof prevTeardown === "function") prevTeardown();
+    window.removeEventListener("scroll", onScroll);
+  };
+  onScroll();
 }
 
 function realityGlobalConfigPayload(root, enabledOverride) {
@@ -36352,67 +36872,88 @@ function renderRealityTouchDevicePanel() {
     : null;
   const canTestCamera = Boolean(data.global_enabled && camera.global_enabled && cameraState.eligible && cameraState.consented && cameraState.enabled && cameraBackend.available);
   return `
-    <article id="reality-audio" class="exp-detail-card reality-device-card reality-workspace-card">
-      <div class="reality-touch-section-head">
-        <div><span>能力出口</span><h3>音频输出</h3></div>
-        <span class="reality-audio-backend ${audio.backend_available ? "ready" : "limited"}">${audio.backend_available ? "设备直连可用" : "仅系统默认"}</span>
+    <article id="reality-audio" class="rt2-sec" data-component="Local Audio">
+      <div class="rt2-sec-head">
+        <span class="rt2-sec-index">06</span>
+        <div class="rt2-sec-title"><span>能力出口</span><h3>音频输出</h3></div>
+        <span class="rt2-state ${audio.backend_available ? "ok" : "warn"}">${audio.backend_available ? "设备直连可用" : "仅系统默认"}</span>
       </div>
-      <p class="reality-device-intro">选择现实触及实际播放到的电脑输出端点。蓝牙音响需要先由 Windows 完成连接；插件不负责配对。</p>
-      <div class="reality-device-controls">
-        <label>
-          <span>输出设备</span>
-          <select data-reality-touch-device>${options || '<option value="system_default">跟随系统默认输出</option>'}</select>
+      <div class="rt2-sec-body">
+        <p class="rt2-intro">选择现实触及实际播放到的电脑输出端点。蓝牙音响需要先由 Windows 完成连接；插件不负责配对。</p>
+        <div class="rt2-row">
+          <label><span>输出设备</span><select data-reality-touch-device>${options || '<option value="system_default">跟随系统默认输出</option>'}</select></label>
+        </div>
+        <label class="rt2-slider">
+          <span class="rt2-slider-head"><b>现实触及播放音量</b><output data-reality-touch-volume-output>${Number(audio.playback_volume ?? 35)}%</output></span>
+          <input type="range" data-reality-touch-volume min="0" max="100" step="1" value="${Number(audio.playback_volume ?? 35)}">
+          <small>仅影响现实触及的本机播放，不修改普通聊天 TTS 音量。</small>
         </label>
-        <button type="button" class="primary" data-reality-touch-device-save>保存设备与音量</button>
-        <button type="button" data-reality-touch-refresh>刷新列表</button>
-        <button type="button" data-reality-touch-test data-reality-touch-test-kind="device" ${canTest ? "" : "disabled"}>播放固定测试音频</button>
-      </div>
-      <label class="reality-device-volume">
-        <span>现实触及播放音量 <output data-reality-touch-volume-output>${Number(audio.playback_volume ?? 35)}%</output></span>
-        <input type="range" data-reality-touch-volume min="0" max="100" step="1" value="${Number(audio.playback_volume ?? 35)}">
-        <small>仅影响现实触及的本机播放，不修改普通聊天 TTS 音量。</small>
-      </label>
-      <div class="reality-device-status ${audio.selected_device_missing ? "error" : ""}">
-        <b>${audio.selected_device_missing ? "所选设备当前离线" : `当前路由：${escapeHtml(audio.label || "跟随系统默认输出")}`}</b>
-        <span>${escapeHtml(audio.error || (audio.backend_available ? "指定设备离线或播放失败时，会自动回退到系统默认输出并记录诊断。" : "安装音频路由依赖并重载插件后，可选择具体耳机、扬声器或蓝牙音响。"))}</span>
+        <div class="rt2-actions">
+          <button type="button" class="primary" data-reality-touch-device-save>保存设备与音量</button>
+          <button type="button" class="soft" data-reality-touch-refresh>刷新列表</button>
+          <button type="button" class="soft" data-reality-touch-test data-reality-touch-test-kind="device" ${canTest ? "" : "disabled"}>播放固定测试音频</button>
+        </div>
+        <div class="rt2-result ${audio.selected_device_missing ? "err" : ""}">
+          <b>${audio.selected_device_missing ? "所选设备当前离线" : `当前路由：${escapeHtml(audio.label || "跟随系统默认输出")}`}</b>
+          <span>${escapeHtml(audio.error || (audio.backend_available ? "指定设备离线或播放失败时，会自动回退到系统默认输出并记录诊断。" : "安装音频路由依赖并重载插件后，可选择具体耳机、扬声器或蓝牙音响。"))}</span>
+        </div>
       </div>
     </article>
-    <article id="reality-camera" class="exp-detail-card reality-device-card reality-workspace-card">
-      <div class="reality-touch-section-head">
-        <div><span>环境感知</span><h3>摄像头</h3></div>
-        <span class="reality-audio-backend ${cameraBackend.available ? "ready" : "limited"}">${cameraBackend.available ? "单帧后端可用" : "后端不可用"}</span>
+    <article id="reality-camera" class="rt2-sec" data-component="Local Camera">
+      <div class="rt2-sec-head">
+        <span class="rt2-sec-index">07</span>
+        <div class="rt2-sec-title"><span>环境感知</span><h3>摄像头</h3></div>
+        <span class="rt2-state ${cameraBackend.available ? "ok" : "warn"}">${cameraBackend.available ? "单帧后端可用" : "后端不可用"}</span>
       </div>
-      <p class="reality-device-intro">页面不会自动扫描。点击“扫描摄像头”只读取设备名称和 OpenCV 索引，不采集画面；真正可用性由授权后的单帧测试确认。</p>
-      <form class="reality-device-controls" data-reality-touch-camera-config>
-        <label class="reality-enable-field">
-          <input type="checkbox" name="camera_enabled" ${camera.global_enabled ? "checked" : ""}>
-          <span><b>启用摄像头能力总开关</b><small>仍需当前用户单独授权并开启用户策略。</small></span>
-        </label>
-        <label class="reality-enable-field">
-          <input type="checkbox" name="proactive_curiosity_enabled" ${camera.proactive_curiosity_enabled ? "checked" : ""}>
-          <span><b>启用主动视觉好奇链路</b><small>作为独立候选交给主动 Agent 按语义判断，不按吃饭、穿搭等关键词硬触发。</small></span>
-        </label>
-        <label><span>摄像头设备</span><select name="camera_index">${cameraIndexKnown ? "" : `<option value="${currentCameraIndex}" selected>当前手动索引 ${currentCameraIndex}</option>`}${cameraIndexOptions || `<option value="${currentCameraIndex}">尚未扫描 · 当前索引 ${currentCameraIndex}</option>`}</select></label>
-        <label><span>最小读取间隔</span><input type="number" name="min_interval_seconds" min="10" max="3600" step="10" value="${Number(camera.min_interval_seconds ?? 60)}"></label>
-        <label><span>读取超时</span><input type="number" name="capture_timeout_seconds" min="2" max="20" step="1" value="${Number(camera.capture_timeout_seconds ?? 5)}"></label>
-        <label><span>视觉分析超时</span><input type="number" name="analysis_timeout_seconds" min="5" max="90" step="5" value="${Number(camera.analysis_timeout_seconds ?? 25)}"></label>
-        <label><span>允许直看的最低主动档</span><select name="proactive_min_tier">${[[1, "L1 克制"], [2, "L2 轻陪伴"], [3, "L3 稳定陪伴"], [4, "L4 亲密陪伴"], [5, "L5 持续在线"]].map(([value, label]) => `<option value="${value}" ${Number(camera.proactive_min_tier ?? 4) === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>
-        <label><span>主动单帧每日上限</span><input type="number" name="proactive_max_daily" min="0" max="10" step="1" value="${Number(camera.proactive_max_daily ?? 1)}"><small>0 表示只可询问</small></label>
-        <label><span>主动单帧行为冷却</span><input type="number" name="proactive_cooldown_minutes" min="10" max="1440" step="10" value="${Number(camera.proactive_cooldown_minutes ?? 240)}"><small>分钟</small></label>
-        <button type="submit" class="primary">保存摄像头配置</button>
-        <button type="button" data-reality-touch-camera-scan ${cameraBackend.enumerator_available ? "" : "disabled"}>扫描摄像头</button>
-        <button type="button" data-reality-touch-camera-test ${canTestCamera ? "" : "disabled"}>读取并预览单帧</button>
-      </form>
-      <div class="reality-device-status ${cameraBackend.available ? "" : "error"}">
-        <b>${camera.global_enabled ? `当前使用摄像头索引 ${Number(camera.camera_index ?? 0)}` : "摄像头能力总开关关闭"}</b>
-        <span>${escapeHtml(camera.devices_error || cameraBackend.error || (camera.devices_scanned_at ? `上次扫描发现 ${cameraDevices.length} 个入口；同一实体摄像头可能因 DirectShow/Media Foundation 显示多个索引。` : "尚未扫描设备。扫描不会采集画面。"))}</span>
+      <div class="rt2-sec-body">
+        <p class="rt2-intro">页面不会自动扫描。点击“扫描摄像头”只读取设备名称和 OpenCV 索引，不采集画面；真正可用性由授权后的单帧测试确认。</p>
+        <form class="rt2-form" data-reality-touch-camera-config>
+          <fieldset class="rt2-group">
+            <legend>能力开关</legend>
+            <div class="rt2-row">
+              <div class="rt2-switch-row">
+                <input type="checkbox" id="rt2-camera-enabled" name="camera_enabled" ${camera.global_enabled ? "checked" : ""}>
+                <label class="rt2-switch" for="rt2-camera-enabled"><span class="rt2-switch-track" aria-hidden="true"></span></label>
+                <label for="rt2-camera-enabled"><b>启用摄像头能力总开关</b><small>仍需当前用户单独授权并开启用户策略。</small></label>
+              </div>
+              <div class="rt2-switch-row">
+                <input type="checkbox" id="rt2-curiosity" name="proactive_curiosity_enabled" ${camera.proactive_curiosity_enabled ? "checked" : ""}>
+                <label class="rt2-switch" for="rt2-curiosity"><span class="rt2-switch-track" aria-hidden="true"></span></label>
+                <label for="rt2-curiosity"><b>启用主动视觉好奇链路</b><small>作为独立候选交给主动 Agent 按语义判断，不按吃饭、穿搭等关键词硬触发。</small></label>
+              </div>
+            </div>
+          </fieldset>
+          <fieldset class="rt2-group">
+            <legend>读取参数</legend>
+            <div class="rt2-row">
+              <label><span>摄像头设备</span><select name="camera_index">${cameraIndexKnown ? "" : `<option value="${currentCameraIndex}" selected>当前手动索引 ${currentCameraIndex}</option>`}${cameraIndexOptions || `<option value="${currentCameraIndex}">尚未扫描 · 当前索引 ${currentCameraIndex}</option>`}</select></label>
+              <label><span>允许直看的最低主动档</span><select name="proactive_min_tier">${[[1, "L1 克制"], [2, "L2 轻陪伴"], [3, "L3 稳定陪伴"], [4, "L4 亲密陪伴"], [5, "L5 持续在线"]].map(([value, label]) => `<option value="${value}" ${Number(camera.proactive_min_tier ?? 4) === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>
+            </div>
+            <div class="rt2-row cols2">
+              <label><span>最小读取间隔（秒）</span><input type="number" name="min_interval_seconds" min="10" max="3600" step="10" value="${Number(camera.min_interval_seconds ?? 60)}"></label>
+              <label><span>读取超时（秒）</span><input type="number" name="capture_timeout_seconds" min="2" max="20" step="1" value="${Number(camera.capture_timeout_seconds ?? 5)}"></label>
+              <label><span>视觉分析超时（秒）</span><input type="number" name="analysis_timeout_seconds" min="5" max="90" step="5" value="${Number(camera.analysis_timeout_seconds ?? 25)}"></label>
+              <label><span>主动单帧每日上限</span><input type="number" name="proactive_max_daily" min="0" max="10" step="1" value="${Number(camera.proactive_max_daily ?? 1)}"><small>0 表示只可询问</small></label>
+              <label><span>主动单帧行为冷却（分）</span><input type="number" name="proactive_cooldown_minutes" min="10" max="1440" step="10" value="${Number(camera.proactive_cooldown_minutes ?? 240)}"></label>
+            </div>
+          </fieldset>
+          <div class="rt2-actions">
+            <button type="submit" class="primary">保存摄像头配置</button>
+            <button type="button" class="soft" data-reality-touch-camera-scan ${cameraBackend.enumerator_available ? "" : "disabled"}>扫描摄像头</button>
+            <button type="button" class="soft" data-reality-touch-camera-test ${canTestCamera ? "" : "disabled"}>读取并预览单帧</button>
+          </div>
+        </form>
+        <div class="rt2-result ${cameraBackend.available ? "" : "err"}">
+          <b>${camera.global_enabled ? `当前使用摄像头索引 ${Number(camera.camera_index ?? 0)}` : "摄像头能力总开关关闭"}</b>
+          <span>${escapeHtml(camera.devices_error || cameraBackend.error || (camera.devices_scanned_at ? `上次扫描发现 ${cameraDevices.length} 个入口；同一实体摄像头可能因 DirectShow/Media Foundation 显示多个索引。` : "尚未扫描设备。扫描不会采集画面。"))}</span>
+        </div>
+        ${cameraPreview ? `
+          <figure class="rt2-cam-preview">
+            <img src="${escapeHtml(cameraPreview.data_url)}" alt="本次摄像头单帧临时预览">
+            <figcaption><b>本次临时预览</b><span>仅保留在当前页面内存中；刷新或离开页面即消失，不写入插件数据和磁盘。</span></figcaption>
+          </figure>
+        ` : ""}
       </div>
-      ${cameraPreview ? `
-        <figure class="reality-camera-preview">
-          <img src="${escapeHtml(cameraPreview.data_url)}" alt="本次摄像头单帧临时预览">
-          <figcaption><b>本次临时预览</b><span>仅保留在当前页面内存中；刷新或离开页面即消失，不写入插件数据和磁盘。</span></figcaption>
-        </figure>
-      ` : ""}
     </article>
   `;
 }
@@ -36424,12 +36965,13 @@ function renderRealityTouchSettings() {
   const user = selectedRealityTouchUser();
   if (!user) {
     return `
-      <article id="reality-automation" class="exp-detail-card reality-touch-card reality-workspace-card">
-        <div class="reality-touch-section-head">
-          <div><span>用户与场景</span><h3>主动语音扩展</h3></div>
+      <article id="reality-automation" class="rt2-sec" data-component="Users and Reminders">
+        <div class="rt2-sec-head">
+          <span class="rt2-sec-index">08</span>
+          <div class="rt2-sec-title"><span>用户与场景</span><h3>主动语音扩展</h3></div>
           <button type="button" class="soft" data-reality-touch-refresh>刷新</button>
         </div>
-        <div class="exp-settings-empty">还没有可配置的私聊用户。请先让用户与 Bot 建立一次私聊，再刷新本页。</div>
+        <div class="rt2-sec-body"><div class="rt2-empty">还没有可配置的私聊用户。请先让用户与 Bot 建立一次私聊，再刷新本页。</div></div>
       </article>
     `;
   }
@@ -36451,7 +36993,7 @@ function renderRealityTouchSettings() {
   const dayLabels = ["一", "二", "三", "四", "五", "六", "日"];
   const activeDays = new Set(Array.isArray(alarm.days) ? alarm.days.map(Number) : [0, 1, 2, 3, 4, 5, 6]);
   const dayChecks = dayLabels.map((label, index) => `
-    <label class="reality-day-check">
+    <label class="rt2-day">
       <input type="checkbox" name="reality_day" value="${index}" ${activeDays.has(index) ? "checked" : ""} ${confirmed ? "" : "disabled"}>
       <span>周${label}</span>
     </label>
@@ -36459,156 +37001,139 @@ function renderRealityTouchSettings() {
   const formDisabled = confirmed ? "" : "disabled";
   const testDisabled = data.global_enabled && confirmed && alarm.time ? "" : "disabled";
   return `
-    <article id="reality-automation" class="exp-detail-card reality-touch-card reality-workspace-card">
-      <div class="reality-touch-section-head">
-        <div><span>用户与场景</span><h3>主动语音扩展</h3></div>
+    <article id="reality-automation" class="rt2-sec" data-component="Users and Reminders">
+      <div class="rt2-sec-head">
+        <span class="rt2-sec-index">08</span>
+        <div class="rt2-sec-title"><span>用户与场景</span><h3>主动语音扩展</h3></div>
         <button type="button" class="soft" data-reality-touch-refresh>刷新状态</button>
       </div>
-      <label class="reality-user-select">
-        <span>配置对象</span>
-        <select data-reality-touch-user>${options}</select>
-      </label>
-      <section class="reality-consent-strip ${confirmed ? "ok" : "pending"}">
-        <div>
-          <b>${confirmed ? "用户已完成知情确认" : "等待用户本人确认"}</b>
-          <span>${confirmed ? `仅授权本机音频 · 协议 v${escapeHtml(String(consent.version || data.consent_version || 1))}` : "页面不能代替用户授权。请让该用户在与 Bot 的私聊中手动发送下方完整命令。"}</span>
-        </div>
-        ${confirmed ? `<span class="reality-consent-time">${consent.confirmed_at ? escapeHtml(formatDailyReviewTime(consent.confirmed_at)) : "已记录"}</span>` : `<button type="button" data-reality-touch-copy>复制确认命令</button>`}
-      </section>
-      ${confirmed ? "" : `<div class="reality-command-box"><code>${escapeHtml(command)}</code></div>`}
-      <section class="reality-consent-strip ${cameraConfirmed ? "ok" : "pending"}">
-        <div>
-          <b>${!cameraEligible ? "该用户不能访问主机摄像头" : cameraConfirmed ? "主机管理用户已授权摄像头单帧" : "摄像头仍需主机管理用户独立确认"}</b>
-          <span>${!cameraEligible ? "摄像头观察的是运行 AstrBot 的主机环境，只允许 AstrBot 管理员或关系角色明确设为 owner 的主要用户使用。普通私聊、目标用户名单与主动权限均不会授予摄像头访问。" : cameraConfirmed ? `仅授权 camera_single_frame · 协议 v${escapeHtml(String(cameraState.consent_version || 1))}` : "音频授权不会自动开放摄像头。请由主机管理用户在自己的私聊中发起确认。"}</span>
-        </div>
-        ${!cameraEligible ? "" : cameraConfirmed ? `<span class="reality-consent-time">${cameraState.confirmed_at ? escapeHtml(formatDailyReviewTime(cameraState.confirmed_at)) : "已记录"}</span>` : `<button type="button" data-reality-touch-camera-copy>复制摄像头确认命令</button>`}
-      </section>
-      ${cameraEligible && !cameraConfirmed ? `<div class="reality-command-box"><code>${escapeHtml(cameraCommand)}</code></div>` : ""}
-      <form class="reality-policy-form" data-reality-touch-camera-policy-form>
-        <label class="reality-enable-field">
-          <input type="checkbox" name="reality_camera_enabled" ${cameraState.enabled ? "checked" : ""} ${cameraEligible && cameraConfirmed ? "" : "disabled"}>
-          <span><b>允许该主机管理用户的明确任务读取单帧</b><small>普通私聊用户不能获得此能力；仍受摄像头总开关、读取冷却和任务目的约束。</small></span>
-        </label>
-        <label class="reality-field">
-          <span>主动视觉策略</span>
-          <select name="reality_camera_proactive_mode" ${cameraEligible && cameraConfirmed ? "" : "disabled"}>
-            <option value="off" ${String(cameraState.proactive_mode || "off") === "off" ? "selected" : ""}>关闭主动视觉好奇</option>
-            <option value="ask" ${String(cameraState.proactive_mode || "off") === "ask" ? "selected" : ""}>有价值时先自然询问</option>
-            <option value="auto" ${String(cameraState.proactive_mode || "off") === "auto" ? "selected" : ""}>达到强度后可主动单帧</option>
-          </select>
-          <small>低于全局最低档时，auto 会自动降级为 ask。</small>
-        </label>
-        <label class="reality-field">
-          <span>该用户主动单帧日额度</span>
-          <input type="number" name="reality_camera_proactive_max_daily" min="-1" max="10" step="1" value="${Number(cameraState.proactive_max_daily ?? -1)}" ${cameraEligible && cameraConfirmed ? "" : "disabled"}>
-          <small>-1 继承全局，0 禁止直接主动读取。</small>
-        </label>
-        <button type="submit" ${cameraEligible && cameraConfirmed ? "" : "disabled"}>保存摄像头用户策略</button>
-      </form>
-      <form class="reality-policy-form" data-reality-touch-policy-form>
-        <label class="reality-enable-field">
-          <input type="checkbox" name="reality_proactive_voice" ${user.policy?.proactive_voice_enabled ? "checked" : ""} ${formDisabled}>
-          <span><b>将 Bot 的主动语音同步到所选设备</b><small>仅当主动引擎本轮选择 voice 动作时播放；仍受主动频率、免打扰和用户授权约束。</small></span>
-        </label>
-        <label class="reality-device-volume compact">
-          <span>主动语音播放音量 <output data-reality-touch-proactive-volume-output>${Number(user.policy?.playback_volume ?? data.audio_output?.playback_volume ?? 35)}%</output></span>
-          <input type="range" name="reality_proactive_volume" data-reality-touch-proactive-volume min="0" max="100" step="1" value="${Number(user.policy?.playback_volume ?? data.audio_output?.playback_volume ?? 35)}" ${formDisabled}>
-          <small>仅影响主动陪伴语音同步，不影响闹钟和固定测试音频。</small>
-        </label>
-        <button type="submit" ${formDisabled}>保存主动语音策略</button>
-      </form>
-      <div class="reality-scenario-head">
-        <div><span>计划模板</span><h4>起床提醒</h4></div>
-        <small>这是现实触及的一个使用示例，不是该能力的全部用途。</small>
+      <div class="rt2-sec-body">
+        <label class="rt2-user-pick"><span>配置对象</span><select data-reality-touch-user>${options}</select></label>
+        <section class="rt2-consent ${confirmed ? "ok" : "pending"}">
+          <span class="rt2-consent-icon" aria-hidden="true"></span>
+          <div>
+            <b>${confirmed ? "用户已完成知情确认" : "等待用户本人确认"}</b>
+            <span>${confirmed ? `仅授权本机音频 · 协议 v${escapeHtml(String(consent.version || data.consent_version || 1))}` : "页面不能代替用户授权。请让该用户在与 Bot 的私聊中手动发送下方完整命令。"}</span>
+          </div>
+          ${confirmed ? `<time>${consent.confirmed_at ? escapeHtml(formatDailyReviewTime(consent.confirmed_at)) : "已记录"}</time>` : `<button type="button" class="soft" data-reality-touch-copy>复制确认命令</button>`}
+        </section>
+        ${confirmed ? "" : `<div class="rt2-cmd"><code>${escapeHtml(command)}</code></div>`}
+        <section class="rt2-consent ${cameraConfirmed ? "ok" : "pending"}">
+          <span class="rt2-consent-icon" aria-hidden="true"></span>
+          <div>
+            <b>${!cameraEligible ? "该用户不能访问主机摄像头" : cameraConfirmed ? "主机管理用户已授权摄像头单帧" : "摄像头仍需主机管理用户独立确认"}</b>
+            <span>${!cameraEligible ? "摄像头观察的是运行 AstrBot 的主机环境，只允许 AstrBot 管理员或关系角色明确设为 owner 的主要用户使用。普通私聊、目标用户名单与主动权限均不会授予摄像头访问。" : cameraConfirmed ? `仅授权 camera_single_frame · 协议 v${escapeHtml(String(cameraState.consent_version || 1))}` : "音频授权不会自动开放摄像头。请由主机管理用户在自己的私聊中发起确认。"}</span>
+          </div>
+          ${!cameraEligible ? "" : cameraConfirmed ? `<time>${cameraState.confirmed_at ? escapeHtml(formatDailyReviewTime(cameraState.confirmed_at)) : "已记录"}</time>` : `<button type="button" class="soft" data-reality-touch-camera-copy>复制摄像头确认命令</button>`}
+        </section>
+        ${cameraEligible && !cameraConfirmed ? `<div class="rt2-cmd"><code>${escapeHtml(cameraCommand)}</code></div>` : ""}
+        <form class="rt2-form" data-reality-touch-camera-policy-form>
+          <fieldset class="rt2-group">
+            <legend>摄像头用户策略</legend>
+            <div class="rt2-switch-row">
+              <input type="checkbox" id="rt2-user-camera" name="reality_camera_enabled" ${cameraState.enabled ? "checked" : ""} ${cameraEligible && cameraConfirmed ? "" : "disabled"}>
+              <label class="rt2-switch" for="rt2-user-camera"><span class="rt2-switch-track" aria-hidden="true"></span></label>
+              <label for="rt2-user-camera"><b>允许该主机管理用户的明确任务读取单帧</b><small>普通私聊用户不能获得此能力；仍受摄像头总开关、读取冷却和任务目的约束。</small></label>
+            </div>
+            <div class="rt2-row">
+              <label><span>主动视觉策略</span>
+                <select name="reality_camera_proactive_mode" ${cameraEligible && cameraConfirmed ? "" : "disabled"}>
+                  <option value="off" ${String(cameraState.proactive_mode || "off") === "off" ? "selected" : ""}>关闭主动视觉好奇</option>
+                  <option value="ask" ${String(cameraState.proactive_mode || "off") === "ask" ? "selected" : ""}>有价值时先自然询问</option>
+                  <option value="auto" ${String(cameraState.proactive_mode || "off") === "auto" ? "selected" : ""}>达到强度后可主动单帧</option>
+                </select>
+                <small>低于全局最低档时，auto 会自动降级为 ask。</small>
+              </label>
+              <label><span>该用户主动单帧日额度</span>
+                <input type="number" name="reality_camera_proactive_max_daily" min="-1" max="10" step="1" value="${Number(cameraState.proactive_max_daily ?? -1)}" ${cameraEligible && cameraConfirmed ? "" : "disabled"}>
+                <small>-1 继承全局，0 禁止直接主动读取。</small>
+              </label>
+            </div>
+          </fieldset>
+          <div class="rt2-actions"><button type="submit" class="primary" ${cameraEligible && cameraConfirmed ? "" : "disabled"}>保存摄像头用户策略</button></div>
+        </form>
+        <form class="rt2-form" data-reality-touch-policy-form>
+          <fieldset class="rt2-group">
+            <legend>主动语音策略</legend>
+            <div class="rt2-switch-row">
+              <input type="checkbox" id="rt2-proactive-voice" name="reality_proactive_voice" ${user.policy?.proactive_voice_enabled ? "checked" : ""} ${formDisabled}>
+              <label class="rt2-switch" for="rt2-proactive-voice"><span class="rt2-switch-track" aria-hidden="true"></span></label>
+              <label for="rt2-proactive-voice"><b>将 Bot 的主动语音同步到所选设备</b><small>仅当主动引擎本轮选择 voice 动作时播放；仍受主动频率、免打扰和用户授权约束。</small></label>
+            </div>
+            <label class="rt2-slider">
+              <span class="rt2-slider-head"><b>主动语音播放音量</b><output data-reality-touch-proactive-volume-output>${Number(user.policy?.playback_volume ?? data.audio_output?.playback_volume ?? 35)}%</output></span>
+              <input type="range" name="reality_proactive_volume" data-reality-touch-proactive-volume min="0" max="100" step="1" value="${Number(user.policy?.playback_volume ?? data.audio_output?.playback_volume ?? 35)}" ${formDisabled}>
+              <small>仅影响主动陪伴语音同步，不影响闹钟和固定测试音频。</small>
+            </label>
+          </fieldset>
+          <div class="rt2-actions"><button type="submit" class="primary" ${formDisabled}>保存主动语音策略</button></div>
+        </form>
+        <form class="rt2-form" data-reality-touch-form>
+          <fieldset class="rt2-group">
+            <legend>起床提醒 · 计划模板</legend>
+            <small class="rt2-legend-note">这是现实触及的一个使用示例，不是该能力的全部用途。</small>
+            <div class="rt2-row">
+              <label><span>起床时间</span><input type="time" name="reality_time" value="${escapeHtml(alarm.time || "07:30")}" ${formDisabled} required></label>
+              <label><span>最多触达</span>
+                <select name="reality_repeat_count" ${formDisabled}>
+                  ${[1, 2, 3, 4, 5, 6].map((count) => `<option value="${count}" ${Number(alarm.repeat_count || 1) === count ? "selected" : ""}>${count} 次</option>`).join("")}
+                </select>
+              </label>
+              <label><span>确认等待（5-300 秒）</span><input type="number" name="reality_repeat_interval" min="5" max="300" step="5" value="${escapeHtml(String(alarm.repeat_interval_seconds || 20))}" ${formDisabled}></label>
+              <label><span>稍后再叫（分钟）</span><input type="number" name="reality_snooze_minutes" min="1" max="120" step="1" value="${escapeHtml(String(alarm.snooze_minutes || 10))}" ${formDisabled}></label>
+            </div>
+            <div class="rt2-row cols2">
+              <label><span>起始音量（0-100%）</span><input type="number" name="reality_playback_volume" min="0" max="100" step="1" value="${escapeHtml(String(alarm.playback_volume ?? data.audio_output?.playback_volume ?? 35))}" ${formDisabled}></label>
+              <label><span>每轮增量（%）</span><input type="number" name="reality_volume_step" min="0" max="30" step="1" value="${escapeHtml(String(alarm.volume_step ?? 8))}" ${formDisabled}></label>
+              <label><span>最高音量（%）</span><input type="number" name="reality_max_volume" min="0" max="100" step="1" value="${escapeHtml(String(alarm.max_volume ?? 70))}" ${formDisabled}></label>
+              <label><span>淡入时间（毫秒）</span><input type="number" name="reality_fade_in_ms" min="0" max="5000" step="100" value="${escapeHtml(String(alarm.fade_in_ms ?? 800))}" ${formDisabled}></label>
+              <label><span>聊天触达</span>
+                <select name="reality_delivery_mode" ${formDisabled}>
+                  <option value="chat_on_failure" ${alarm.delivery_mode === "chat_on_failure" ? "selected" : ""}>音频失败时发消息</option>
+                  <option value="audio_only" ${alarm.delivery_mode === "audio_only" ? "selected" : ""}>仅本机音频</option>
+                  <option value="audio_and_chat" ${alarm.delivery_mode === "audio_and_chat" ? "selected" : ""}>音频和消息都发送</option>
+                </select>
+              </label>
+            </div>
+            <div class="rt2-row">
+              <div class="rt2-switch-row">
+                <input type="checkbox" id="rt2-alarm-enabled" name="reality_enabled" ${alarm.enabled ? "checked" : ""} ${formDisabled}>
+                <label class="rt2-switch" for="rt2-alarm-enabled"><span class="rt2-switch-track" aria-hidden="true"></span></label>
+                <label for="rt2-alarm-enabled"><b>启用该用户的起床语音</b><small>总开关关闭时保留设置但不会触发</small></label>
+              </div>
+              <div class="rt2-switch-row">
+                <input type="checkbox" id="rt2-ack" name="reality_require_ack" ${alarm.require_acknowledgement !== false ? "checked" : ""} ${formDisabled}>
+                <label class="rt2-switch" for="rt2-ack"><span class="rt2-switch-track" aria-hidden="true"></span></label>
+                <label for="rt2-ack"><b>等待用户确认醒来</b><small>用户回复“醒了”会停止后续触达，也可要求稍后再叫</small></label>
+              </div>
+            </div>
+            <fieldset class="rt2-group" ${formDisabled}><legend>重复日期</legend>
+              <div class="rt2-days">${dayChecks}</div>
+            </fieldset>
+            <label><span>叫醒偏好（可选）</span>
+              <textarea name="reality_message" rows="3" maxlength="240" placeholder="例如：温柔一点，提醒我上午有课" ${formDisabled}>${escapeHtml(alarm.message || "")}</textarea>
+              <small>${escapeHtml(data.dynamic_message_hint || "每次触发时按人格、关系与当天语境动态生成")}；这里的内容只作为补充要求，不会固定复读。</small>
+            </label>
+          </fieldset>
+          <div class="rt2-actions">
+            <button type="submit" class="primary" ${formDisabled}>保存起床设置</button>
+            <button type="button" class="soft" data-reality-touch-test data-reality-touch-test-kind="scenario" ${testDisabled}>生成并试听</button>
+            <button type="button" class="soft danger" data-reality-touch-disable ${alarm.enabled ? "" : "disabled"}>关闭该用户闹钟</button>
+          </div>
+        </form>
+        <section class="rt2-nested">
+          <div class="rt2-nested-head"><div><span>官方 Cron</span><h4>自定义现实触及提醒</h4></div></div>
+          <small class="rt2-legend-note">在私聊中明确说“用现实触及提醒我……”即可创建；时间由 AstrBot 官方任务管理。</small>
+          ${customReminders.length ? `<div class="rt2-reminders">${customReminders.map((item) => {
+            const active = ["registering", "scheduled", "triggered"].includes(String(item.status || ""));
+            const statusText = ({ registering: "登记中", scheduled: "等待触发", triggered: "准备执行", delivering: "正在交付", completed: "已完成", delivery_failed: "交付失败", completed_without_delivery: "未执行", cancelled: "已取消", failed: "登记失败" })[String(item.status || "")] || String(item.status || "未知");
+            return `<div class="rt2-reminder-row">
+              <div><b>${escapeHtml(item.topic || "未命名提醒")}</b><span>${escapeHtml(item.scheduled_text || "-")} · ${escapeHtml(statusText)} · ${escapeHtml(String(item.playback_volume ?? "-"))}%</span></div>
+              ${active ? `<button type="button" class="soft danger" data-reality-touch-reminder-cancel="${escapeHtml(item.id || "")}">取消</button>` : ""}
+            </div>`;
+          }).join("")}</div>` : `<div class="rt2-empty">暂无自定义现实触及提醒。</div>`}
+        </section>
       </div>
-      <form class="reality-alarm-form" data-reality-touch-form>
-        <div class="reality-form-grid">
-          <label class="reality-field">
-            <span>起床时间</span>
-            <input type="time" name="reality_time" value="${escapeHtml(alarm.time || "07:30")}" ${formDisabled} required>
-          </label>
-          <label class="reality-field">
-            <span>最多触达</span>
-            <select name="reality_repeat_count" ${formDisabled}>
-              ${[1, 2, 3, 4, 5, 6].map((count) => `<option value="${count}" ${Number(alarm.repeat_count || 1) === count ? "selected" : ""}>${count} 次</option>`).join("")}
-            </select>
-          </label>
-          <label class="reality-field">
-            <span>确认等待</span>
-            <input type="number" name="reality_repeat_interval" min="5" max="300" step="5" value="${escapeHtml(String(alarm.repeat_interval_seconds || 20))}" ${formDisabled}>
-            <small>5-300 秒</small>
-          </label>
-          <label class="reality-field">
-            <span>稍后再叫</span>
-            <input type="number" name="reality_snooze_minutes" min="1" max="120" step="1" value="${escapeHtml(String(alarm.snooze_minutes || 10))}" ${formDisabled}>
-            <small>默认分钟数</small>
-          </label>
-          <label class="reality-field">
-            <span>起始音量</span>
-            <input type="number" name="reality_playback_volume" min="0" max="100" step="1" value="${escapeHtml(String(alarm.playback_volume ?? data.audio_output?.playback_volume ?? 35))}" ${formDisabled}>
-            <small>0-100%</small>
-          </label>
-          <label class="reality-field">
-            <span>每轮增量</span>
-            <input type="number" name="reality_volume_step" min="0" max="30" step="1" value="${escapeHtml(String(alarm.volume_step ?? 8))}" ${formDisabled}>
-            <small>每次增加百分比</small>
-          </label>
-          <label class="reality-field">
-            <span>最高音量</span>
-            <input type="number" name="reality_max_volume" min="0" max="100" step="1" value="${escapeHtml(String(alarm.max_volume ?? 70))}" ${formDisabled}>
-            <small>不会超过此值</small>
-          </label>
-          <label class="reality-field">
-            <span>淡入时间</span>
-            <input type="number" name="reality_fade_in_ms" min="0" max="5000" step="100" value="${escapeHtml(String(alarm.fade_in_ms ?? 800))}" ${formDisabled}>
-            <small>毫秒，0 表示关闭</small>
-          </label>
-          <label class="reality-field">
-            <span>聊天触达</span>
-            <select name="reality_delivery_mode" ${formDisabled}>
-              <option value="chat_on_failure" ${alarm.delivery_mode === "chat_on_failure" ? "selected" : ""}>音频失败时发消息</option>
-              <option value="audio_only" ${alarm.delivery_mode === "audio_only" ? "selected" : ""}>仅本机音频</option>
-              <option value="audio_and_chat" ${alarm.delivery_mode === "audio_and_chat" ? "selected" : ""}>音频和消息都发送</option>
-            </select>
-          </label>
-          <label class="reality-enable-field">
-            <input type="checkbox" name="reality_enabled" ${alarm.enabled ? "checked" : ""} ${formDisabled}>
-            <span><b>启用该用户的起床语音</b><small>总开关关闭时保留设置但不会触发</small></span>
-          </label>
-          <label class="reality-enable-field">
-            <input type="checkbox" name="reality_require_ack" ${alarm.require_acknowledgement !== false ? "checked" : ""} ${formDisabled}>
-            <span><b>等待用户确认醒来</b><small>用户回复“醒了”会停止后续触达，也可要求稍后再叫</small></span>
-          </label>
-        </div>
-        <fieldset class="reality-days" ${formDisabled}>
-          <legend>重复日期</legend>
-          <div>${dayChecks}</div>
-        </fieldset>
-        <label class="reality-message-field">
-          <span>叫醒偏好（可选）</span>
-          <textarea name="reality_message" rows="3" maxlength="240" placeholder="例如：温柔一点，提醒我上午有课" ${formDisabled}>${escapeHtml(alarm.message || "")}</textarea>
-          <small>${escapeHtml(data.dynamic_message_hint || "每次触发时按人格、关系与当天语境动态生成")}；这里的内容只作为补充要求，不会固定复读。</small>
-        </label>
-        <div class="reality-form-actions">
-          <button type="submit" class="primary" ${formDisabled}>保存起床设置</button>
-          <button type="button" data-reality-touch-test data-reality-touch-test-kind="scenario" ${testDisabled}>生成并试听</button>
-          <button type="button" class="danger soft" data-reality-touch-disable ${alarm.enabled ? "" : "disabled"}>关闭该用户闹钟</button>
-        </div>
-      </form>
-      <section class="reality-custom-reminders">
-        <div class="reality-scenario-head">
-          <div><span>官方 Cron</span><h4>自定义现实触及提醒</h4></div>
-          <small>在私聊中明确说“用现实触及提醒我……”即可创建；时间由 AstrBot 官方任务管理。</small>
-        </div>
-        ${customReminders.length ? `<div class="reality-reminder-list">${customReminders.map((item) => {
-          const active = ["registering", "scheduled", "triggered"].includes(String(item.status || ""));
-          const statusText = ({ registering: "登记中", scheduled: "等待触发", triggered: "准备执行", delivering: "正在交付", completed: "已完成", delivery_failed: "交付失败", completed_without_delivery: "未执行", cancelled: "已取消", failed: "登记失败" })[String(item.status || "")] || String(item.status || "未知");
-          return `<div class="reality-reminder-row">
-            <div><b>${escapeHtml(item.topic || "未命名提醒")}</b><span>${escapeHtml(item.scheduled_text || "-")} · ${escapeHtml(statusText)} · ${escapeHtml(String(item.playback_volume ?? "-"))}%</span></div>
-            ${active ? `<button type="button" class="danger soft" data-reality-touch-reminder-cancel="${escapeHtml(item.id || "")}">取消</button>` : ""}
-          </div>`;
-        }).join("")}</div>` : `<div class="exp-settings-empty">暂无自定义现实触及提醒。</div>`}
-      </section>
     </article>
   `;
 }
@@ -36645,40 +37170,42 @@ function renderRealityTouchRuntime() {
     ? "每天"
     : (Array.isArray(alarm.days) ? `周${alarm.days.map((day) => dayLabels[Number(day)]).filter(Boolean).join("、")}` : "-");
   return `
-    <article id="reality-runtime" class="exp-detail-card reality-touch-card reality-runtime-card">
-      <div class="reality-touch-section-head">
+    <section id="reality-runtime" class="rt2-run-card" data-component="Runtime Sidebar">
+      <div class="rt2-run-head">
         <div><span>实时摘要</span><h3>运行状态</h3></div>
-        <span class="reality-global-state ${data.global_enabled ? "on" : "off"}">${data.global_enabled ? "总开关已开启" : "总开关已关闭"}</span>
+        <span class="rt2-run-state ${data.global_enabled ? "on" : "off"}">${data.global_enabled ? "总开关已开启" : "总开关已关闭"}</span>
       </div>
-      <div class="reality-runtime-stats">
-        <div><span>可配置私聊用户</span><b>${escapeHtml(String(counts.users || 0))}</b></div>
-        <div><span>音频已授权</span><b>${escapeHtml(String(counts.consented || 0))}</b></div>
-        <div><span>摄像头已授权</span><b>${escapeHtml(String(counts.camera_consented || 0))}</b></div>
-        <div><span>待执行提醒</span><b>${escapeHtml(String(Number(counts.scheduled || 0) + Number(counts.custom_scheduled || 0)))}</b></div>
+      <div class="rt2-run-body">
+        <div class="rt2-run-stats">
+          <div><span>可配置私聊用户</span><b>${escapeHtml(String(counts.users || 0))}</b></div>
+          <div><span>音频已授权</span><b>${escapeHtml(String(counts.consented || 0))}</b></div>
+          <div><span>摄像头已授权</span><b>${escapeHtml(String(counts.camera_consented || 0))}</b></div>
+          <div><span>待执行提醒</span><b>${escapeHtml(String(Number(counts.scheduled || 0) + Number(counts.custom_scheduled || 0)))}</b></div>
+        </div>
+        ${user ? `
+          <dl class="rt2-run-list">
+            <div><dt>当前用户</dt><dd>${escapeHtml(user.label || user.user_id || "-")}</dd></div>
+            <div><dt>音频授权</dt><dd>${consent.local_audio ? "已授权 local_audio" : "未授权"}</dd></div>
+            <div><dt>主动语音</dt><dd>${user.policy?.proactive_voice_enabled ? "同步到现实设备" : "未开放"}</dd></div>
+            <div><dt>摄像头资格</dt><dd class="${cameraState.eligible ? "" : "dim"}">${cameraState.eligible ? "主机管理用户" : "普通私聊用户，不开放主机摄像头"}</dd></div>
+            <div><dt>摄像头授权</dt><dd class="${cameraState.consented ? "" : "dim"}">${cameraState.consented ? "已授权 camera_single_frame" : "未授权，且不会继承音频或主动权限"}</dd></div>
+            <div><dt>摄像头策略</dt><dd>${cameraState.eligible && cameraState.enabled ? `明确任务可用 · 主动视觉 ${escapeHtml(cameraProactiveStatus)} · 今日 ${escapeHtml(String(cameraProactive.used_today || 0))}/${escapeHtml(String(cameraProactive.daily_limit || 0))}${cameraProactiveReason ? ` · ${escapeHtml(cameraProactiveReason)}` : ""}` : "关闭"}</dd></div>
+            <div><dt>最近单帧观察</dt><dd>${cameraObservation.at ? `${cameraObservation.success ? "成功" : "失败"} · ${escapeHtml(cameraObservation.summary || cameraObservation.error || "已记录")}` : "暂无记录"}</dd></div>
+            <div><dt>播放目标</dt><dd>${escapeHtml(data.audio_output?.label || "跟随系统默认输出")}</dd></div>
+            <div><dt>起床提醒模板</dt><dd>${alarm.time ? `${escapeHtml(alarm.time)} · ${escapeHtml(dayText)}` : "未设置"}</dd></div>
+            <div><dt>下次触发</dt><dd>${escapeHtml(alarm.next_trigger_text || (alarm.enabled ? "等待调度刷新" : "闹钟已关闭"))}</dd></div>
+            <div><dt>最近触发</dt><dd>${escapeHtml(alarm.last_trigger_key || "暂无记录")}</dd></div>
+            <div><dt>本轮触达</dt><dd>${contact.status ? `${escapeHtml(contactStatusText)} · ${escapeHtml(String(contact.attempt || 0))}/${escapeHtml(String(contact.max_attempts || 0))} · ${escapeHtml(String(contact.last_volume || 0))}%` : "暂无会话"}</dd></div>
+            <div><dt>最近播放</dt><dd>${playback.at ? `${playback.success ? "成功" : "失败"} · ${escapeHtml(playback.device_name || playback.device_id || "未知设备")} · ${escapeHtml(String(playback.volume ?? "-"))}%${playback.fallback_from ? " · 已回退默认输出" : ""}` : "暂无记录"}</dd></div>
+          </dl>
+          ${["pending", "playing", "snoozed"].includes(String(contact.status || "")) ? `<button type="button" class="soft danger rt2-run-stop" data-reality-touch-stop-session>停止当前这轮触达</button>` : ""}
+        ` : `<div class="rt2-empty">暂无用户运行态。</div>`}
+        <div class="rt2-boundary">
+          <b>设备边界</b>
+          <span>音频由操作系统管理设备连接。摄像头只在明确任务下读取一帧并立即释放，可能发送给已配置视觉模型做有限状态分析，插件默认不保存原图；不做人脸识别、身份比对、情绪读脸、OCR 或后台持续监控。</span>
+        </div>
       </div>
-      ${user ? `
-        <dl class="reality-runtime-detail">
-          <div><dt>当前用户</dt><dd>${escapeHtml(user.label || user.user_id || "-")}</dd></div>
-          <div><dt>音频授权</dt><dd>${consent.local_audio ? "已授权 local_audio" : "未授权"}</dd></div>
-          <div><dt>主动语音</dt><dd>${user.policy?.proactive_voice_enabled ? "同步到现实设备" : "未开放"}</dd></div>
-          <div><dt>摄像头资格</dt><dd class="${cameraState.eligible ? "" : "denied"}">${cameraState.eligible ? "主机管理用户" : "普通私聊用户，不开放主机摄像头"}</dd></div>
-          <div><dt>摄像头授权</dt><dd class="${cameraState.consented ? "" : "denied"}">${cameraState.consented ? "已授权 camera_single_frame" : "未授权，且不会继承音频或主动权限"}</dd></div>
-          <div><dt>摄像头策略</dt><dd>${cameraState.eligible && cameraState.enabled ? `明确任务可用 · 主动视觉 ${escapeHtml(cameraProactiveStatus)} · 今日 ${escapeHtml(String(cameraProactive.used_today || 0))}/${escapeHtml(String(cameraProactive.daily_limit || 0))}${cameraProactiveReason ? ` · ${escapeHtml(cameraProactiveReason)}` : ""}` : "关闭"}</dd></div>
-          <div><dt>最近单帧观察</dt><dd>${cameraObservation.at ? `${cameraObservation.success ? "成功" : "失败"} · ${escapeHtml(cameraObservation.summary || cameraObservation.error || "已记录")}` : "暂无记录"}</dd></div>
-          <div><dt>播放目标</dt><dd>${escapeHtml(data.audio_output?.label || "跟随系统默认输出")}</dd></div>
-          <div><dt>起床提醒模板</dt><dd>${alarm.time ? `${escapeHtml(alarm.time)} · ${escapeHtml(dayText)}` : "未设置"}</dd></div>
-          <div><dt>下次触发</dt><dd>${escapeHtml(alarm.next_trigger_text || (alarm.enabled ? "等待调度刷新" : "闹钟已关闭"))}</dd></div>
-          <div><dt>最近触发</dt><dd>${escapeHtml(alarm.last_trigger_key || "暂无记录")}</dd></div>
-          <div><dt>本轮触达</dt><dd>${contact.status ? `${escapeHtml(contactStatusText)} · ${escapeHtml(String(contact.attempt || 0))}/${escapeHtml(String(contact.max_attempts || 0))} · ${escapeHtml(String(contact.last_volume || 0))}%` : "暂无会话"}</dd></div>
-          <div><dt>最近播放</dt><dd>${playback.at ? `${playback.success ? "成功" : "失败"} · ${escapeHtml(playback.device_name || playback.device_id || "未知设备")} · ${escapeHtml(String(playback.volume ?? "-"))}%${playback.fallback_from ? " · 已回退默认输出" : ""}` : "暂无记录"}</dd></div>
-        </dl>
-        ${["pending", "playing", "snoozed"].includes(String(contact.status || "")) ? `<button type="button" class="danger soft" data-reality-touch-stop-session>停止当前这轮触达</button>` : ""}
-      ` : `<div class="exp-settings-empty">暂无用户运行态。</div>`}
-      <div class="reality-boundary-note">
-        <b>设备边界</b>
-        <span>音频由操作系统管理设备连接。摄像头只在明确任务下读取一帧并立即释放，可能发送给已配置视觉模型做有限状态分析，插件默认不保存原图；不做人脸识别、身份比对、情绪读脸、OCR 或后台持续监控。</span>
-      </div>
-    </article>
+    </section>
   `;
 }
 
@@ -37303,9 +37830,7 @@ function bindRealityTouchActions(root) {
     if (result) {
       state.realityTouch = result;
       renderRealityTouchPage();
-      if (payload.action === "mihome_start_login") {
-        pollMiHomeLogin(result.mihome?.login?.qr_revision || "");
-      }
+      if (payload.action === "mihome_start_login") pollMiHomeLogin(result.mihome?.login?.qr_revision || "");
     }
   };
   root.querySelector("[data-mihome-login]")?.addEventListener("click", () => runMiHomeAction({ action: "mihome_start_login" }, "米家登录流程已启动"));
@@ -37319,11 +37844,11 @@ function bindRealityTouchActions(root) {
     }, "米家设备控制请求已返回", button));
   });
   root.querySelector("[data-mihome-add-mapping]")?.addEventListener("click", () => {
-    root.querySelector("[data-mihome-mapping-list]")?.insertAdjacentHTML("beforeend", `<div class="reality-mihome-mapping-row"><input data-mihome-alias placeholder="客厅灯"><input data-mihome-did placeholder="设备 DID"><button type="button" class="soft danger" data-mihome-remove-mapping>移除</button></div>`);
+    root.querySelector("[data-mihome-mapping-list]")?.insertAdjacentHTML("beforeend", `<div class="rt2-mi-mapping-row"><input data-mihome-alias placeholder="客厅灯"><input data-mihome-did placeholder="设备 DID"><button type="button" class="soft danger" data-mihome-remove-mapping>移除</button></div>`);
   });
-  root.querySelectorAll("[data-mihome-remove-mapping]").forEach((button) => button.addEventListener("click", () => button.closest(".reality-mihome-mapping-row")?.remove()));
+  root.querySelectorAll("[data-mihome-remove-mapping]").forEach((button) => button.addEventListener("click", () => button.closest(".rt2-mi-mapping-row")?.remove()));
   root.querySelector("[data-mihome-save-mappings]")?.addEventListener("click", async (event) => {
-    const mappings = [...root.querySelectorAll(".reality-mihome-mapping-row")].map((row) => ({
+    const mappings = [...root.querySelectorAll(".rt2-mi-mapping-row")].map((row) => ({
       alias: row.querySelector("[data-mihome-alias]")?.value.trim() || "",
       did: row.querySelector("[data-mihome-did]")?.value.trim() || "",
       category: "none",
@@ -39520,8 +40045,13 @@ $("#memoEditorForm")?.addEventListener("submit", async (event) => {
   }, state.memoEditorId ? "便签已更新" : "便签已保存", submit, { reload: false });
 });
 $("#userFilter").addEventListener("input", renderUsers);
-$("#userScopeFilter")?.addEventListener("change", renderUsers);
 $("#userStatusFilter")?.addEventListener("change", renderUsers);
+document.querySelectorAll("[data-directory-scope]").forEach((button) => {
+  button.addEventListener("click", () => {
+    state.userScopeFilter = button.dataset.directoryScope === "group" ? "group" : "private";
+    renderUsers();
+  });
+});
 $("#userFilterToggle")?.addEventListener("click", (event) => {
   const panel = $("#userFilterPanel");
   if (!panel) return;

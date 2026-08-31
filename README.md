@@ -6,14 +6,17 @@
 
 面向 AstrBot 的持续型 AI 陪伴核心。插件以角色状态、日程、关系和生活事件为统一上下文，为私聊、群聊、主动消息和外部能力提供连续、可配置且可审计的运行基础。
 
-> **使用文档：** [插件 Wiki](https://vue.syuan.org)<br>
-> 安装、配置、功能说明与常见问题请优先查阅 Wiki。
+> ## 📚 **使用前请先阅读 Wiki**
+>
+> **👉 [打开插件 Wiki](https://vue.syuan.org)**
+>
+> 安装、配置、功能说明、常见问题与更新说明都在 Wiki，请优先从这里开始。
 
 | 项目 | 当前信息 |
 | --- | --- |
 | 插件名 | <code>astrbot_plugin_private_companion</code> |
 | 显示名 | 我会永远陪着你 |
-| 版本 | <code>6.4.1</code> |
+| 版本 | <code>6.4.2a</code> |
 | AstrBot | <code>>= 4.22.0</code> |
 | 官方声明平台 | <code>aiocqhttp</code>、<code>qq_official</code> |
 | 管理入口 | AstrBot 插件扩展页中的“陪伴面板”，或可选的独立 WebUI |
@@ -152,7 +155,7 @@ python scripts/build_plugin_package.py
 生成的文件位于 `dist/astrbot_plugin_private_companion-v<版本>.zip`，可直接在 AstrBot WebUI 使用“从本地上传”安装。构建器会校验核心运行文件，并在缺少 `unified_person_registry.py`、多人格配置模块或启动模块时拒绝生成归档。已有 ZIP 也可以再次校验：
 
 ~~~bash
-python scripts/build_plugin_package.py --verify dist/astrbot_plugin_private_companion-v6.4.1.zip
+python scripts/build_plugin_package.py --verify dist/astrbot_plugin_private_companion-v6.4.2a.zip
 ~~~
 
 ### 手动安装
@@ -205,7 +208,7 @@ curl -H "Authorization: Bearer <访问令牌>" http://127.0.0.1:6190/api/v1/over
 
 ## 10 分钟完成首次配置
 
-第一次使用建议先阅读[插件 Wiki](https://vue.syuan.org)，再打开“陪伴面板”点击右上角“配置引导”，按下面顺序配置。
+第一次使用建议先阅读 **[📚 插件 Wiki](https://vue.syuan.org)**，再打开“陪伴面板”点击右上角“配置引导”，按下面顺序配置。
 
 1. 在“总览”确认插件已加载，没有明显错误。
 2. 在“世界知识”确认主回复人格来源。只补充角色资料、世界观资料和关系背景，不要把 AstrBot 主人格原样复制一遍。

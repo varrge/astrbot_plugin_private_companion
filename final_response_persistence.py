@@ -19,12 +19,14 @@ from astrbot.core.star.star_handler import EventType, star_handlers_registry
 
 from .helpers import (
     _format_history_media_marker,
+    _has_history_media_marker,
     _now_ts,
     _safe_float,
     _single_line,
     _strip_internal_message_blocks,
     _strip_outbound_control_blocks,
 )
+from .llm_tool_actions import PHOTO_TOOL_SILENT_SENTINEL
 from .persona_config import runtime_persona_setting
 
 
@@ -190,7 +192,11 @@ class FinalResponsePersistenceCoordinator:
 
     def install_send_tracking(self, event: AstrMessageEvent) -> None:
         if not bool(getattr(event, "_private_companion_persistence_managed", False)):
-            return
+            logger.info(
+                "[PrivateCompanion][SendTracking] _private_companion_persistence_managed not set, calling begin_passive: event=%s",
+                id(event),
+            )
+            self.begin_passive(event)
         ledger = self._event_ledger(event) or self.begin_passive(event)
         try:
             result = event.get_result()
@@ -204,16 +210,46 @@ class FinalResponsePersistenceCoordinator:
             original_send = getattr(event, "send", None)
             if callable(original_send):
                 async def tracked_send(message: Any, *args: Any, **kwargs: Any):
+                    # Strip [[PC_PHOTO_SENT_NO_FOLLOWUP]] from Plain/TextPart
+                    # components or from bare string messages BEFORE sending
+                    # to the adapter.  In streaming mode the on_llm_response
+                    # handler runs after the stream has already been dispatched,
+                    # so the marker must be removed here to prevent it from
+                    # reaching the chat client.
+                    sent_chain = getattr(message, "chain", None)
+                    if isinstance(sent_chain, (list, tuple)) and sent_chain:
+                        for component in sent_chain:
+                            if isinstance(component, (Plain, TextPart)):
+                                text = str(getattr(component, "text", "") or "")
+                                if PHOTO_TOOL_SILENT_SENTINEL in text:
+                                    logger.info(
+                                        "[PrivateCompanion][SendTracking] tracked_send STRIPPING chain: event=%s text_len=%d",
+                                        id(event),
+                                        len(text),
+                                    )
+                                    try:
+                                        component.text = text.replace(PHOTO_TOOL_SILENT_SENTINEL, "")
+                                    except Exception:
+                                        pass
+                    elif isinstance(message, str) and PHOTO_TOOL_SILENT_SENTINEL in message:
+                        logger.info(
+                            "[PrivateCompanion][SendTracking] tracked_send STRIPPING str: event=%s text_len=%d",
+                            id(event),
+                            len(message),
+                        )
+                        message = message.replace(PHOTO_TOOL_SILENT_SENTINEL, "")
                     send_result = await original_send(message, *args, **kwargs)
-                    if send_result is not False:
-                        sent_chain = getattr(message, "chain", None)
-                        if isinstance(sent_chain, (list, tuple)) and sent_chain:
-                            self._append_confirmation(ledger, list(sent_chain))
+                    if send_result is not False and isinstance(sent_chain, (list, tuple)) and sent_chain:
+                        self._append_confirmation(ledger, list(sent_chain))
                     return send_result
 
                 ledger.original_send = original_send
                 setattr(event, "_private_companion_original_send", original_send)
                 event.send = tracked_send
+                logger.info(
+                    "[PrivateCompanion][SendTracking] send wrapper installed: event=%s",
+                    id(event),
+                )
 
         if not callable(ledger.original_send_streaming):
             original_streaming = getattr(event, "send_streaming", None)
@@ -229,7 +265,45 @@ class FinalResponsePersistenceCoordinator:
                         async for message in generator:
                             sent_chain = getattr(message, "chain", None)
                             if isinstance(sent_chain, (list, tuple)) and sent_chain:
+                                # Strip [[PC_PHOTO_SENT_NO_FOLLOWUP]] from streamed
+                                # Plain/TextPart components before they reach the
+                                # adapter.  In streaming mode, on_llm_response
+                                # handlers run after the stream has already been
+                                # sent, so the safety net in
+                                # normalize_tts_enhancement_response cannot
+                                # intercept the marker.  Stripping here covers
+                                # all streaming paths unconditionally.
+                                for component in sent_chain:
+                                    if isinstance(component, (Plain, TextPart)):
+                                        text = str(getattr(component, "text", "") or "")
+                                        if PHOTO_TOOL_SILENT_SENTINEL in text:
+                                            logger.info(
+                                                "[PrivateCompanion][SendTracking] tracked_send_streaming STRIPPING chain: event=%s text_len=%d",
+                                                id(event),
+                                                len(text),
+                                            )
+                                            try:
+                                                component.text = text.replace(PHOTO_TOOL_SILENT_SENTINEL, "")
+                                            except Exception:
+                                                pass
                                 captured.append(list(sent_chain))
+                            else:
+                                # Also check AssistantMessageSegment.content
+                                # for sentinel text (no chain attribute).
+                                content = str(getattr(message, "content", "") or "")
+                                if PHOTO_TOOL_SILENT_SENTINEL in content:
+                                    logger.info(
+                                        "[PrivateCompanion][SendTracking] tracked_send_streaming STRIPPING content: event=%s text_len=%d",
+                                        id(event),
+                                        len(content),
+                                    )
+                                    try:
+                                        stripped = content.replace(PHOTO_TOOL_SILENT_SENTINEL, "")
+                                        message.content = stripped
+                                    except Exception:
+                                        pass
+                                    if stripped.strip():
+                                        captured.append([Plain(stripped)])
                             yield message
 
                     send_result = await original_streaming(
@@ -245,6 +319,10 @@ class FinalResponsePersistenceCoordinator:
 
                 ledger.original_send_streaming = original_streaming
                 event.send_streaming = tracked_send_streaming
+                logger.info(
+                    "[PrivateCompanion][SendTracking] send_streaming wrapper installed: event=%s",
+                    id(event),
+                )
 
         setattr(
             event,
@@ -705,6 +783,31 @@ class FinalResponsePersistenceMixin:
         # chat clients. Keep internal metadata out of that user-visible field.
         visible_response_text = _strip_outbound_control_blocks(response_text)
         message = getattr(event, "_private_companion_official_assistant_message", None)
+        if (
+            not visible_response_text
+            and _has_history_media_marker(response_text)
+            and message is not None
+            and str(getattr(message, "role", "") or "") == "assistant"
+            and self._message_content_text(message)
+        ):
+            try:
+                # A late decorator may replace the visible model text with a
+                # pure media chain. Preserve the original assistant text in
+                # AstrBot history instead of leaking the internal media marker
+                # or leaving the takeover flag stuck on the message.
+                message._no_save = False
+            except Exception as exc:
+                logger.warning(
+                    "[PrivateCompanion] 纯媒体回复恢复 AstrBot 核心保存失败: session=%s error=%s",
+                    _single_line(getattr(event, "unified_msg_origin", ""), 140),
+                    _single_line(exc, 160),
+                )
+                return False
+            logger.info(
+                "[PrivateCompanion] 纯媒体回复已保留转码前正文供 AstrBot 核心保存: %s",
+                _single_line(getattr(event, "unified_msg_origin", ""), 140),
+            )
+            return True
         if (
             not visible_response_text
             or message is None
