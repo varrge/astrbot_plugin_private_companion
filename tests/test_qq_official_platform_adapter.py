@@ -206,6 +206,10 @@ class _PagePlugin(_PlatformHarness):
     def _format_next_proactive(user: dict[str, Any]) -> str:
         return "未计划"
 
+    @staticmethod
+    def _private_user_has_private_footprint(_user_id: str, user: dict[str, Any]) -> bool:
+        return bool(user.get("last_inbound_umo") or user.get("enabled"))
+
 
 class _OfficialQzoneHarness(PlatformCompatibilityMixin, QzoneMixin, LlmToolActionsMixin):
     def __init__(self, *platforms: _FakePlatform) -> None:
@@ -476,6 +480,53 @@ class QqOfficialPlatformAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(summary["stable_platform_identity"])
         self.assertFalse(summary["is_qq_user"])
         self.assertTrue(summary["display_name"].startswith("QQ 官方 · "))
+
+    def test_real_private_footprint_outranks_historical_group_origin(self) -> None:
+        page = PrivateCompanionPageApi(_PagePlugin())
+
+        summary = page._user_summary(
+            "10001",
+            {
+                "profile_origin": "group_observation",
+                "observation_only": True,
+                "last_inbound_umo": "default:FriendMessage:10001",
+                "enabled": True,
+            },
+        )
+
+        self.assertEqual("private", summary["directory_scope"])
+        self.assertFalse(summary["observation_only"])
+
+    def test_enabled_group_observation_without_private_route_stays_in_group_directory(self) -> None:
+        page = PrivateCompanionPageApi(_PagePlugin())
+
+        summary = page._user_summary(
+            "10001",
+            {
+                "profile_origin": "group_observation",
+                "observation_only": True,
+                "enabled": True,
+            },
+        )
+
+        self.assertEqual("group", summary["directory_scope"])
+        self.assertTrue(summary["observation_only"])
+
+    def test_malformed_private_route_does_not_promote_group_observation(self) -> None:
+        page = PrivateCompanionPageApi(_PagePlugin())
+
+        summary = page._user_summary(
+            "10001",
+            {
+                "profile_origin": "group_observation",
+                "observation_only": True,
+                "last_inbound_umo": "broken-route-without-message-type",
+                "enabled": True,
+            },
+        )
+
+        self.assertEqual("group", summary["directory_scope"])
+        self.assertTrue(summary["observation_only"])
 
     def test_official_openid_is_accepted_as_worldbook_identity(self) -> None:
         plugin = _PagePlugin()

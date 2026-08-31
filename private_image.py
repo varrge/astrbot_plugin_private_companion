@@ -1828,6 +1828,10 @@ class PrivateImageMixin:
             else _single_line(_strip_internal_message_blocks(caption), 120)
         )
         separate_chain: list[Any] | None = None
+        primary_has_image = True
+        separate_has_image = False
+        primary_has_caption = bool(visible_caption)
+        separate_has_caption = False
         if reaction_image:
             builder = getattr(self, "_build_reaction_image_component", None)
             try:
@@ -1856,9 +1860,14 @@ class PrivateImageMixin:
                     if delivery_mode == "separate_before":
                         chain = img_chain
                         separate_chain = text_chain
+                        primary_has_caption = False
+                        separate_has_caption = bool(text_chain)
                     else:  # separate_after
                         chain = text_chain or img_chain
                         separate_chain = img_chain if text_chain else None
+                        primary_has_image = text_chain is None
+                        separate_has_image = text_chain is not None
+                        primary_has_caption = bool(text_chain)
                 else:
                     chain = self._build_outbound_chain(
                         visible_caption,
@@ -1891,14 +1900,22 @@ class PrivateImageMixin:
                 )
             )
 
-        async def send_to_current_event() -> tuple[bool, str, bool]:
+        async def send_to_current_event() -> dict[str, Any]:
             try:
                 result = self._build_result_from_chain(chain)
             except Exception as build_error:
                 try:
                     result = event.chain_result(chain)
                 except Exception as fallback_error:
-                    return False, _single_line(fallback_error or build_error, 180), False
+                    return {
+                        "sent": False,
+                        "caption_sent": False,
+                        "uncertain": False,
+                        "image_uncertain": False,
+                        "caption_uncertain": False,
+                        "partial": False,
+                        "error": _single_line(fallback_error or build_error, 180),
+                    }
             try:
                 await event.send(result)
                 # Send the separate chain (caption or image) as a second message
@@ -1907,10 +1924,29 @@ class PrivateImageMixin:
                     try:
                         separate_result = self._build_result_from_chain(separate_chain)
                         await event.send(separate_result)
-                    except Exception:
-                        # Separate send failure is non-critical; main chain already sent
-                        pass
-                return True, "", False
+                    except Exception as separate_error:
+                        error = _single_line(separate_error, 180)
+                        uncertain = send_error_is_ambiguous(separate_error)
+                        return {
+                            "sent": primary_has_image,
+                            "caption_sent": primary_has_caption,
+                            "uncertain": uncertain,
+                            "image_uncertain": bool(uncertain and separate_has_image),
+                            "caption_uncertain": bool(uncertain and separate_has_caption),
+                            "partial": True,
+                            "error": error,
+                        }
+                return {
+                    "sent": primary_has_image or separate_has_image,
+                    "caption_sent": bool(
+                        primary_has_caption or separate_has_caption
+                    ),
+                    "uncertain": False,
+                    "image_uncertain": False,
+                    "caption_uncertain": False,
+                    "partial": False,
+                    "error": "",
+                }
             except Exception as send_error:
                 # A transport timeout can happen after the platform accepted the
                 # message. Retrying here would send the same image twice.
@@ -1920,27 +1956,44 @@ class PrivateImageMixin:
                     _single_line(image_path, 180),
                     _single_line(send_error, 180),
                 )
-                return (
-                    False,
-                    _single_line(send_error, 180),
-                    send_error_is_ambiguous(send_error),
-                )
+                uncertain = send_error_is_ambiguous(send_error)
+                return {
+                    "sent": False,
+                    "caption_sent": False,
+                    "uncertain": uncertain,
+                    "image_uncertain": bool(uncertain and primary_has_image),
+                    "caption_uncertain": bool(uncertain and primary_has_caption),
+                    "partial": False,
+                    "error": _single_line(send_error, 180),
+                }
 
         try:
             group_id = self._extract_group_id_from_event(event)
         except Exception:
             group_id = ""
         if not group_id or not bool(self._private_image_setting("enable_group_nsfw_private_fallback", False)):
-            sent, error, uncertain = await send_to_current_event()
+            delivery = await send_to_current_event()
+            sent = bool(delivery.get("sent"))
+            error = _single_line(delivery.get("error"), 180)
+            uncertain = bool(delivery.get("uncertain"))
+            partial = bool(delivery.get("partial"))
             return {
+                **delivery,
                 "sent": sent,
                 "uncertain": uncertain,
+                "partial": partial,
                 "destination": "current",
                 "message": (
-                    "图片已发送"
+                    f"图片已发送，但说明文字发送失败：{error or '未知错误'}"
+                    if sent and partial
+                    else "图片已发送"
                     if sent
+                    else f"说明文字已发送；图片发送回执未确认，为避免重复图片，本轮不再重试：{error or '未知错误'}"
+                    if uncertain and partial
                     else f"图片发送回执未确认，平台可能已经接收；为避免重复图片，本轮不再重试：{error or '未知错误'}"
                     if uncertain
+                    else f"说明文字已发送，但图片发送失败：{error or '未知错误'}"
+                    if partial
                     else f"图片发送失败：{error or '未知错误'}"
                 ),
             }
@@ -1954,17 +2007,29 @@ class PrivateImageMixin:
             _single_line(review.get("provider_id"), 120) or "-",
         )
         if label == "safe":
-            sent, error, uncertain = await send_to_current_event()
+            delivery = await send_to_current_event()
+            sent = bool(delivery.get("sent"))
+            error = _single_line(delivery.get("error"), 180)
+            uncertain = bool(delivery.get("uncertain"))
+            partial = bool(delivery.get("partial"))
             return {
+                **delivery,
                 "sent": sent,
                 "uncertain": uncertain,
+                "partial": partial,
                 "destination": "group",
                 "review_label": label,
                 "message": (
-                    "图片已发送"
+                    f"图片已发送，但说明文字发送失败：{error or '未知错误'}"
+                    if sent and partial
+                    else "图片已发送"
                     if sent
+                    else f"说明文字已发送；图片发送回执未确认，为避免重复图片，本轮不再重试：{error or '未知错误'}"
+                    if uncertain and partial
                     else f"图片发送回执未确认，平台可能已经接收；为避免重复图片，本轮不再重试：{error or '未知错误'}"
                     if uncertain
+                    else f"说明文字已发送，但图片发送失败：{error or '未知错误'}"
+                    if partial
                     else f"图片发送失败：{error or '未知错误'}"
                 ),
             }
@@ -1984,27 +2049,96 @@ class PrivateImageMixin:
             target_user = ""
         sender = getattr(self, "_send_atrelay_chain_to_target", None)
         if target_user and callable(sender):
+            image_sent = False
+            caption_sent = False
+            image_uncertain = False
+            caption_uncertain = False
             try:
-                sent, error, _used_umo = await sender(
+                primary_sent, error, _used_umo = await sender(
                     event,
                     message_type="private",
                     target_id=target_user,
                     chain=chain,
                 )
+                image_sent = bool(primary_sent and primary_has_image)
+                caption_sent = bool(primary_sent and primary_has_caption)
+                partial = False
+                if not primary_sent:
+                    ambiguous = send_error_is_ambiguous(RuntimeError(str(error or "")))
+                    image_uncertain = bool(ambiguous and primary_has_image)
+                    caption_uncertain = bool(ambiguous and primary_has_caption)
+                if primary_sent and separate_chain is not None:
+                    try:
+                        separate_sent, separate_error, _used_umo = await sender(
+                            event,
+                            message_type="private",
+                            target_id=target_user,
+                            chain=separate_chain,
+                        )
+                    except Exception as separate_exc:
+                        separate_sent = False
+                        separate_error = _single_line(separate_exc, 180)
+                        ambiguous = send_error_is_ambiguous(separate_exc)
+                        image_uncertain = bool(ambiguous and separate_has_image)
+                        caption_uncertain = bool(ambiguous and separate_has_caption)
+                    if separate_sent:
+                        image_sent = image_sent or separate_has_image
+                        caption_sent = caption_sent or separate_has_caption
+                    if not separate_sent:
+                        ambiguous = send_error_is_ambiguous(
+                            RuntimeError(str(separate_error or ""))
+                        )
+                        image_uncertain = image_uncertain or bool(
+                            ambiguous and separate_has_image
+                        )
+                        caption_uncertain = caption_uncertain or bool(
+                            ambiguous and separate_has_caption
+                        )
+                        partial = True
+                        error = separate_error
             except Exception as exc:
-                sent, error = False, _single_line(exc, 180)
-            if sent:
+                error = _single_line(exc, 180)
+                ambiguous = send_error_is_ambiguous(exc)
+                image_uncertain = bool(ambiguous and primary_has_image)
+                caption_uncertain = bool(ambiguous and primary_has_caption)
+                partial = False
+            uncertain = image_uncertain or caption_uncertain
+            if image_sent:
                 return {
                     "sent": True,
+                    "caption_sent": caption_sent,
+                    "uncertain": uncertain,
+                    "image_uncertain": image_uncertain,
+                    "caption_uncertain": caption_uncertain,
+                    "partial": partial,
                     "destination": "private",
                     "review_label": label,
-                    "message": "图片不适合在群内发送，已私聊发送",
+                    "message": (
+                        f"图片已私聊发送，但说明文字发送回执未确认：{_single_line(error, 160) or '未知错误'}"
+                        if caption_uncertain
+                        else f"图片已私聊发送，但说明文字发送失败：{_single_line(error, 160) or '未知错误'}"
+                        if partial
+                        else "图片不适合在群内发送，已私聊发送"
+                    ),
                 }
             return {
                 "sent": False,
+                "caption_sent": caption_sent,
+                "uncertain": uncertain,
+                "image_uncertain": image_uncertain,
+                "caption_uncertain": caption_uncertain,
+                "partial": partial,
                 "destination": "blocked",
                 "review_label": label,
-                "message": f"图片不适合在群内发送，且私聊发送失败：{_single_line(error, 160) or '没有可用私聊会话'}",
+                "message": (
+                    f"说明文字已私聊发送，但图片发送回执未确认：{_single_line(error, 160) or '未知错误'}"
+                    if image_uncertain and caption_sent
+                    else f"图片私聊发送回执未确认，为避免重复发送，本轮不再重试：{_single_line(error, 160) or '未知错误'}"
+                    if uncertain
+                    else f"说明文字已私聊发送，但图片发送失败：{_single_line(error, 160) or '未知错误'}"
+                    if partial
+                    else f"图片不适合在群内发送，且私聊发送失败：{_single_line(error, 160) or '没有可用私聊会话'}"
+                ),
             }
         return {
             "sent": False,
@@ -6191,4 +6325,3 @@ class PrivateImageMixin:
         if isinstance(vision_task, asyncio.Task) and not vision_task.done():
             vision_task.cancel()
         logger.info("[PrivateCompanion] 私聊单图等待补充后无文字指示,但原事件不可用: user=%s", user_id)
-

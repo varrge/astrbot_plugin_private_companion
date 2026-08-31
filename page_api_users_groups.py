@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+import asyncio
 import re
 import hashlib
 import hmac
@@ -798,6 +799,10 @@ class PrivateCompanionPageApiUsersGroupsMixin:
                 return self._error("current_interaction_expires_at is outside the allowed range")
         try:
             action_message = ""
+            relationship_sync_error = ""
+            relationship_user_to_emit = None
+            relationship_snapshot_to_confirm = None
+            relationship_user_to_confirm = None
             async with self.plugin._data_lock:
                 save_sections = {"users"}
                 user = self.plugin._get_user(user_id)
@@ -815,6 +820,12 @@ class PrivateCompanionPageApiUsersGroupsMixin:
                         "clear_open_loops",
                     )
                 ) or bool(self._single_line(payload.get("remove_open_loop_text"), 120))
+                if relationship_update_requested and (
+                    private_memory_mutation
+                    or "nickname" in payload
+                    or "style" in payload
+                ):
+                    return self._error("关系设置请单独提交，不要与档案或私聊记忆修改合并")
                 private_memory_revision = None
                 memory_managed_getter = getattr(
                     self.plugin, "_req041_private_memory_managed", None
@@ -1119,21 +1130,6 @@ class PrivateCompanionPageApiUsersGroupsMixin:
                     if callable(voice_refresher):
                         voice_refresher()
                         save_sections.add("expression_voice_profile")
-                if relationship_update_requested:
-                    snapshot_emitter = getattr(self.plugin, "_req041_emit_relationship_snapshot", None)
-                    if callable(snapshot_emitter):
-                        snapshot_result = snapshot_emitter(
-                            user,
-                            reason_code="administrator_relationship_update",
-                        )
-                        snapshot_status = str(snapshot_result.get("status") or "") if isinstance(snapshot_result, dict) else ""
-                        snapshot_code = str(snapshot_result.get("code") or "") if isinstance(snapshot_result, dict) else ""
-                        if snapshot_status not in {"enqueued", "duplicate"} and snapshot_code != "dual_write_not_active":
-                            user.clear()
-                            user.update(user_before_relationship_update or {})
-                            return self._error(
-                                f"关系账户同步失败（{self._single_line(snapshot_code or snapshot_status, 80) or 'unknown'}），本次修改未保存"
-                            )
                 if private_memory_mutation and private_memory_managed:
                     committer = getattr(
                         self.plugin, "_req041_commit_authoritative_private_memory", None
@@ -1145,8 +1141,64 @@ class PrivateCompanionPageApiUsersGroupsMixin:
                     ):
                         return self._error("权威私聊记忆已发生并发变更，请刷新后重试")
                     save_sections.add("_req041_private_memory")
+                if relationship_update_requested:
+                    snapshot_emitter = getattr(self.plugin, "_req041_emit_relationship_snapshot", None)
+                    if not callable(snapshot_emitter):
+                        if getattr(self.plugin, "req041_dual_write_producer", None) is not None:
+                            user.clear()
+                            user.update(user_before_relationship_update or {})
+                            return self._error("关系账户同步不可用，本次修改未保存")
+                    if callable(snapshot_emitter):
+                        relationship_user_to_emit = deepcopy(user)
                 self.plugin._save_data_sync(sections=save_sections)
+                if relationship_user_to_emit is not None:
+                    flush = getattr(self.plugin, "_flush_scheduled_data_save", None)
+                    if not callable(flush):
+                        return self._error("关系设置已写入，但持久化确认不可用；尚未同步关系账户")
+                    try:
+                        await asyncio.wait_for(flush(), timeout=10.0)
+                    except asyncio.TimeoutError:
+                        return self._error("关系设置已写入，但持久化仍在进行；尚未同步关系账户")
+                    default_dirty = getattr(self.plugin, "_default_data_save_is_dirty", None)
+                    dirty_personas = getattr(self.plugin, "_dirty_persona_ids", None)
+                    if (
+                        callable(default_dirty)
+                        and default_dirty()
+                        or callable(dirty_personas)
+                        and dirty_personas()
+                    ):
+                        return self._error("关系设置已写入，但持久化尚未完成；尚未同步关系账户")
+                    snapshot_emitter = getattr(self.plugin, "_req041_emit_relationship_snapshot", None)
+                    snapshot_result = snapshot_emitter(
+                        relationship_user_to_emit,
+                        reason_code="administrator_relationship_update",
+                    )
+                    snapshot_status = str(snapshot_result.get("status") or "") if isinstance(snapshot_result, dict) else ""
+                    snapshot_code = str(snapshot_result.get("code") or "") if isinstance(snapshot_result, dict) else ""
+                    if snapshot_status not in {"enqueued", "duplicate"} and snapshot_code != "dual_write_not_active":
+                        return self._error(
+                            f"关系设置已写入，但关系账户同步失败（{self._single_line(snapshot_code or snapshot_status, 80) or 'unknown'}）"
+                        )
+                    if snapshot_code != "dual_write_not_active":
+                        relationship_snapshot_to_confirm = dict(snapshot_result)
+                        relationship_user_to_confirm = relationship_user_to_emit
                 snapshot = deepcopy(user)
+            if relationship_snapshot_to_confirm is not None:
+                confirmer = getattr(self.plugin, "_req041_confirm_relationship_snapshot", None)
+                confirmation = (
+                    await confirmer(relationship_user_to_confirm, relationship_snapshot_to_confirm)
+                    if callable(confirmer)
+                    else {"ok": False, "code": "relationship_snapshot_confirmation_unavailable"}
+                )
+                if not isinstance(confirmation, dict) or not confirmation.get("ok"):
+                    relationship_sync_error = self._single_line(
+                        confirmation.get("code") if isinstance(confirmation, dict) else "",
+                        80,
+                    ) or "relationship_snapshot_not_applied"
+            if relationship_sync_error:
+                return self._error(
+                    f"关系设置已写入，但关系账户尚未同步完成（{relationship_sync_error}），请稍后刷新"
+                )
             result = self._user_summary(user_id, snapshot)
             result.update(
                 {

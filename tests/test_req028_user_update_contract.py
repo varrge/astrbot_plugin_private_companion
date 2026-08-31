@@ -75,6 +75,7 @@ def _load_update_user() -> Any:
     method = next(node for node in owner.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "update_user")
     namespace: dict[str, Any] = {
         "Any": Any,
+        "asyncio": asyncio,
         "allowed_expression_bands": allowed_expression_bands,
         "current_interaction_projection": current_interaction_projection,
         "deepcopy": copy.deepcopy,
@@ -128,10 +129,15 @@ SETTLE_INTERACTION = _load_interaction_settler()
 
 
 class _AsyncLock:
+    def __init__(self) -> None:
+        self.locked = False
+
     async def __aenter__(self) -> "_AsyncLock":
+        self.locked = True
         return self
 
     async def __aexit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.locked = False
         return None
 
 
@@ -141,6 +147,16 @@ class _Plugin:
         self._data_lock = _AsyncLock()
         self.saved = 0
         self.relationship_snapshot_result = {"status": "enqueued", "source_revision": 1}
+        self.relationship_confirmation_result = {
+            "ok": True,
+            "code": "relationship_snapshot_applied",
+        }
+        self.relationship_confirmation_saw_lock = False
+        self.relationship_confirmation_saved_count = 0
+        self.flushed = 0
+        self.sequence: list[str] = []
+        self.flush_error: Exception | None = None
+        self.flush_leaves_dirty = False
 
     def _get_user(self, user_id: str) -> dict[str, Any]:
         return self.data["users"][user_id]
@@ -188,11 +204,35 @@ class _Plugin:
         reason_code: str,
     ) -> dict[str, Any]:
         del reason_code
+        self.sequence.append("emit")
         return dict(self.relationship_snapshot_result)
+
+    async def _req041_confirm_relationship_snapshot(
+        self,
+        _user: dict[str, Any],
+        _emitted: dict[str, Any],
+    ) -> dict[str, Any]:
+        self.relationship_confirmation_saw_lock = self._data_lock.locked
+        self.relationship_confirmation_saved_count = self.saved
+        return dict(self.relationship_confirmation_result)
+
+    async def _flush_scheduled_data_save(self) -> None:
+        self.flushed += 1
+        self.sequence.append("flush")
+        if self.flush_error is not None:
+            raise self.flush_error
+
+    def _default_data_save_is_dirty(self) -> bool:
+        return self.flush_leaves_dirty
+
+    @staticmethod
+    def _dirty_persona_ids() -> set[str]:
+        return set()
 
     def _save_data_sync(self, *, sections: set[str] | None = None) -> None:
         del sections
         self.saved += 1
+        self.sequence.append("save")
 
 
 class _Host:
@@ -264,8 +304,83 @@ class Req028UserUpdateContractTests(unittest.TestCase):
         result = asyncio.run(host.update_user())
 
         self.assertFalse(result["ok"])
+        self.assertEqual(400, host.plugin.data["users"]["10001"]["relationship_score"])
+        self.assertEqual(1, host.plugin.saved)
+        self.assertEqual(1, host.plugin.flushed)
+
+    def test_relationship_update_does_not_report_success_before_snapshot_is_applied(self) -> None:
+        base = {"relationship_role": "friend", "relationship_mode": "normal", "relationship_score": 4}
+        host = _Host(copy.deepcopy(base))
+        host.plugin.relationship_confirmation_result = {
+            "ok": False,
+            "code": "relationship_snapshot_not_applied",
+        }
+        REQUEST.payload = {"user_id": "10001", "companion_intimacy": 400}
+
+        result = asyncio.run(host.update_user())
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(400, host.plugin.data["users"]["10001"]["relationship_score"])
+        self.assertEqual(1, host.plugin.saved)
+        self.assertFalse(host.plugin.relationship_confirmation_saw_lock)
+        self.assertEqual(1, host.plugin.relationship_confirmation_saved_count)
+        self.assertEqual(1, host.plugin.flushed)
+        self.assertEqual(["save", "flush", "emit"], host.plugin.sequence)
+
+    def test_relationship_update_rejects_missing_emitter_while_dual_write_is_active(self) -> None:
+        base = {"relationship_role": "friend", "relationship_mode": "normal", "relationship_score": 4}
+        host = _Host(copy.deepcopy(base))
+        host.plugin.req041_dual_write_producer = object()
+        host.plugin._req041_emit_relationship_snapshot = None
+        REQUEST.payload = {"user_id": "10001", "companion_intimacy": 400}
+
+        result = asyncio.run(host.update_user())
+
+        self.assertFalse(result["ok"])
         self.assertEqual(base, host.plugin.data["users"]["10001"])
         self.assertEqual(0, host.plugin.saved)
+
+    def test_relationship_update_rejects_combined_profile_or_memory_mutation(self) -> None:
+        base = {"relationship_role": "friend", "relationship_mode": "normal", "relationship_score": 4}
+        for extra in ({"nickname": "新称呼"}, {"clear_emotion_state": True}):
+            with self.subTest(extra=extra):
+                host = _Host(copy.deepcopy(base))
+                REQUEST.payload = {
+                    "user_id": "10001",
+                    "companion_intimacy": 400,
+                    **extra,
+                }
+
+                result = asyncio.run(host.update_user())
+
+                self.assertFalse(result["ok"])
+                self.assertEqual(base, host.plugin.data["users"]["10001"])
+                self.assertEqual(0, host.plugin.saved)
+                self.assertEqual(0, host.plugin.flushed)
+
+    def test_relationship_snapshot_is_not_enqueued_when_durable_save_fails(self) -> None:
+        base = {"relationship_role": "friend", "relationship_mode": "normal", "relationship_score": 4}
+        host = _Host(copy.deepcopy(base))
+        host.plugin.flush_error = RuntimeError("disk unavailable")
+        REQUEST.payload = {"user_id": "10001", "companion_intimacy": 400}
+
+        result = asyncio.run(host.update_user())
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(["save", "flush"], host.plugin.sequence)
+        self.assertNotIn("emit", host.plugin.sequence)
+
+    def test_relationship_snapshot_is_not_enqueued_while_save_remains_dirty(self) -> None:
+        base = {"relationship_role": "friend", "relationship_mode": "normal", "relationship_score": 4}
+        host = _Host(copy.deepcopy(base))
+        host.plugin.flush_leaves_dirty = True
+        REQUEST.payload = {"user_id": "10001", "companion_intimacy": 400}
+
+        result = asyncio.run(host.update_user())
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(["save", "flush"], host.plugin.sequence)
+        self.assertNotIn("emit", host.plugin.sequence)
 
     def test_owner_only_interaction_bands_are_rejected_server_side(self) -> None:
         friend = {"relationship_role": "friend", "relationship_mode": "normal", "relationship_score": 0}

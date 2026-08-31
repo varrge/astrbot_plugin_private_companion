@@ -1464,22 +1464,42 @@ class LlmToolActionsMixin:
             }
         sent = bool(delivery.get("sent"))
         uncertain = bool(delivery.get("uncertain"))
+        partial = bool(delivery.get("partial"))
+        image_uncertain = bool(delivery.get("image_uncertain"))
+        caption_uncertain = bool(delivery.get("caption_uncertain"))
+        caption_sent = bool(delivery.get("caption_sent"))
         if sent:
             sent_paths.add(path_key)
             setattr(event, "_private_companion_photo_tool_sent", True)
-            setattr(event, "_private_companion_photo_tool_sent_caption", visible_caption)
+            setattr(
+                event,
+                "_private_companion_photo_tool_sent_caption",
+                "" if partial else visible_caption,
+            )
         payload = {
-            "status": "success" if sent else "delivery_uncertain" if uncertain else "delivery_failed",
+            "status": "delivery_uncertain" if uncertain and not sent else "partial_success" if partial else "success" if sent else "delivery_failed",
             "success": sent,
             "sent": sent,
+            "delivery_partial": partial,
             "delivery_uncertain": uncertain,
+            "image_uncertain": image_uncertain,
+            "caption_uncertain": caption_uncertain,
+            "caption_sent": caption_sent,
             "delivery": _single_line(delivery.get("destination"), 30),
             "message": _single_line(delivery.get("message"), 220) or ("图片已发送" if sent else "图片发送失败"),
             "must_not_claim_sent": not sent,
             "same_turn_retry_allowed": False,
             "final_response_instruction": (
                 f"图片及可选 caption 已作为本轮唯一可见回复发送，只输出 {PHOTO_TOOL_SILENT_SENTINEL}。"
+                if sent and not partial
+                else "图片已发送，但 caption 发送回执未确认。不要重复 caption，也不要断言 caption 已成功或失败。"
+                if sent and caption_uncertain
+                else "图片已发送，但 caption 未成功送达。请输出原 caption，不要声称它已随图片发送。"
                 if sent
+                else "caption 已发送，但图片发送回执未确认。不要重复 caption，不要断言图片成功或失败，也不要再次发送。"
+                if partial and uncertain
+                else "caption 已发送，但图片未送达。不要重复 caption，也不要声称图片已发送。"
+                if partial
                 else "不要再次发送或重新生成；按 message 如实说明当前投递结果。"
             ),
         }
@@ -3904,6 +3924,7 @@ class LlmToolActionsMixin:
                 image_path=image_path if ok else "",
             )
         sent = False
+        delivery_partial = False
         delivery_deferred = False
         delivery: dict[str, Any] = {}
         generation_trace_id = _single_line(generation_metadata.get("trace_id"), 80)
@@ -3966,17 +3987,21 @@ class LlmToolActionsMixin:
                         _single_line(exc, 180),
                     )
             sent = bool(delivery.get("sent"))
+            delivery_partial = bool(delivery.get("partial"))
             if callable(trace_writer):
                 trace_writer(
                     generation_trace_id,
                     "delivery_deferred"
                     if delivery_deferred
+                    else "delivery_partial"
+                    if delivery_partial
                     else "delivery_completed"
                     if sent
                     else "delivery_failed",
-                    status="ok" if sent or delivery_deferred else "error",
+                    status="partial_success" if delivery_partial else "ok" if sent or delivery_deferred else "error",
                     data={
                         "sent": sent,
+                        "partial": delivery_partial,
                         "deferred": delivery_deferred,
                         "destination": delivery.get("destination"),
                         "message": delivery.get("message"),
@@ -3986,7 +4011,11 @@ class LlmToolActionsMixin:
             if sent:
                 try:
                     setattr(event, "_private_companion_photo_tool_sent", True)
-                    setattr(event, "_private_companion_photo_tool_sent_caption", message)
+                    setattr(
+                        event,
+                        "_private_companion_photo_tool_sent_caption",
+                        "" if delivery_partial else message,
+                    )
                 except Exception:
                     pass
         if callable(annotator):
@@ -4018,6 +4047,9 @@ class LlmToolActionsMixin:
                     reference_used=used_reference if reference_usage_known else None,
                 )
         delivery_uncertain = bool(delivery.get("uncertain"))
+        image_uncertain = bool(delivery.get("image_uncertain"))
+        caption_uncertain = bool(delivery.get("caption_uncertain"))
+        caption_sent = bool(delivery.get("caption_sent"))
         overall_success = bool(ok and (not send_image or sent or delivery_deferred))
         public_reference_plan = [
             {
@@ -4030,7 +4062,11 @@ class LlmToolActionsMixin:
         ]
         result_payload = {
             "status": (
-                "success"
+                "delivery_uncertain"
+                if delivery_uncertain and not sent
+                else "partial_success"
+                if delivery_partial
+                else "success"
                 if overall_success
                 else "delivery_uncertain"
                 if ok and send_image and delivery_uncertain
@@ -4082,7 +4118,11 @@ class LlmToolActionsMixin:
             "prompt_hash": _single_line(generation_metadata.get("prompt_hash"), 80),
             "sent": sent,
             "delivery_deferred": delivery_deferred,
+            "delivery_partial": delivery_partial,
             "delivery_uncertain": delivery_uncertain,
+            "image_uncertain": image_uncertain,
+            "caption_uncertain": caption_uncertain,
+            "caption_sent": caption_sent,
             "delivery": _single_line(delivery.get("destination"), 30),
             "safety_review": _single_line(delivery.get("review_label"), 30),
             "note": _single_line(note, 220),
@@ -4090,7 +4130,15 @@ class LlmToolActionsMixin:
             "same_turn_retry_allowed": False,
             "final_response_instruction": (
                 f"图片及可选的自然 caption 已作为本轮唯一可见回复发送。最终回复不要留空，只输出 {PHOTO_TOOL_SILENT_SENTINEL}。"
+                if sent and not delivery_partial
+                else "图片已发送，但自然 caption 发送回执未确认。不要重复 caption，也不要断言 caption 已成功或失败。"
+                if sent and caption_uncertain
+                else "图片已发送，但自然 caption 未成功送达。最终回复请输出原自然 caption，不要声称它已随图片发送。"
                 if sent
+                else "自然 caption 已发送，但图片发送回执未确认。不要重复 caption，不要断言图片成功或失败，也不要再次发送。"
+                if delivery_partial and delivery_uncertain
+                else "自然 caption 已发送，但图片未送达。不要重复 caption，也不要声称图片已发送。"
+                if delivery_partial
                 else f"图片已生成并交给主动发送链；只有非回执的自然 caption 才会随图发送。不要输出状态回执，只输出 {PHOTO_TOOL_SILENT_SENTINEL}。"
                 if delivery_deferred
                 else ""
@@ -6926,6 +6974,7 @@ class LlmToolActionsMixin:
         )
 
         sent = False
+        delivery_partial = False
         delivery: dict[str, Any] = {}
         visible_caption = self._sanitize_photo_tool_caption(caption, limit=120)
         if send_image:
@@ -6943,10 +6992,15 @@ class LlmToolActionsMixin:
                     "message": f"图片发送失败：{_single_line(exc, 180) or '未知错误'}",
                 }
             sent = bool(delivery.get("sent"))
+            delivery_partial = bool(delivery.get("partial"))
             if sent:
                 try:
                     setattr(event, "_private_companion_photo_tool_sent", True)
-                    setattr(event, "_private_companion_photo_tool_sent_caption", visible_caption)
+                    setattr(
+                        event,
+                        "_private_companion_photo_tool_sent_caption",
+                        "" if delivery_partial else visible_caption,
+                    )
                 except Exception:
                     pass
 
@@ -7001,20 +7055,35 @@ class LlmToolActionsMixin:
         if sent:
             self._mark_reaction_asset_used(lookup.get("image_id"), event=event)
         delivery_uncertain = bool(delivery.get("uncertain"))
+        image_uncertain = bool(delivery.get("image_uncertain"))
+        caption_uncertain = bool(delivery.get("caption_uncertain"))
+        caption_sent = bool(delivery.get("caption_sent"))
         success = bool(image_path and (not send_image or sent))
         if send_image:
             self._log_reaction_expression_event(
                 event,
                 stage="delivery",
                 decision=(
-                    "sent"
+                    "uncertain"
+                    if delivery_uncertain and not sent
+                    else "partial"
+                    if delivery_partial
+                    else "sent"
                     if sent
                     else "uncertain"
                     if delivery_uncertain
                     else "failed"
                 ),
                 reason=(
-                    "delivered"
+                    "delivery_uncertain"
+                    if delivery_uncertain and not sent
+                    else "caption_delivery_uncertain"
+                    if caption_uncertain
+                    else "caption_delivery_failed"
+                    if sent and delivery_partial
+                    else "image_delivery_failed"
+                    if delivery_partial
+                    else "delivered"
                     if sent
                     else "delivery_uncertain"
                     if delivery_uncertain
@@ -7022,7 +7091,11 @@ class LlmToolActionsMixin:
                 ),
                 scope=scope,
                 status=(
-                    "success"
+                    "delivery_uncertain"
+                    if delivery_uncertain and not sent
+                    else "partial_success"
+                    if delivery_partial
+                    else "success"
                     if sent
                     else "delivery_uncertain"
                     if delivery_uncertain
@@ -7039,7 +7112,11 @@ class LlmToolActionsMixin:
             )
         result_payload = {
             "status": (
-                "success"
+                "delivery_uncertain"
+                if delivery_uncertain and not sent
+                else "partial_success"
+                if delivery_partial
+                else "success"
                 if success
                 else "delivery_uncertain"
                 if delivery_uncertain
@@ -7049,7 +7126,11 @@ class LlmToolActionsMixin:
             "found": True,
             "send_requested": send_image,
             "sent": sent,
+            "delivery_partial": delivery_partial,
             "delivery_uncertain": delivery_uncertain,
+            "image_uncertain": image_uncertain,
+            "caption_uncertain": caption_uncertain,
+            "caption_sent": caption_sent,
             "message": (
                 _single_line(delivery.get("message"), 220)
                 if send_image
@@ -7066,7 +7147,15 @@ class LlmToolActionsMixin:
             "must_not_claim_sent": not sent,
             "final_response_instruction": (
                 f"完整正文 caption 与图片已一并发送。最终回复不要留空，只输出 {PHOTO_TOOL_SILENT_SENTINEL}。"
+                if sent and not delivery_partial
+                else "图片已发送，但完整正文 caption 发送回执未确认。不要重复正文，也不要断言正文已成功或失败。"
+                if sent and caption_uncertain
+                else "图片已发送，但完整正文 caption 未成功送达。最终回复请输出原完整正文，不要声称正文已随图片发送。"
                 if sent
+                else "完整正文 caption 已发送，但图片发送回执未确认。不要重复正文，不要断言图片成功或失败，也不要再次发送。"
+                if delivery_partial and delivery_uncertain
+                else "完整正文 caption 已发送，但图片未送达。不要重复正文，也不要声称图片已发送。"
+                if delivery_partial
                 else ""
             ),
         }

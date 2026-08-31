@@ -4346,6 +4346,87 @@ class PrivateCompanionPlugin(
             )
             return {"status": "failed", "code": "relationship_snapshot_dual_write_failed"}
 
+    async def _req041_confirm_relationship_snapshot(
+        self,
+        user: dict[str, Any],
+        emitted: dict[str, Any],
+        *,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        """Wait until a page-initiated relationship snapshot is queryable."""
+        try:
+            status = _single_line(emitted.get("status"), 20)
+            code = _single_line(emitted.get("code"), 80)
+            if code == "dual_write_not_active":
+                return {"ok": True, "code": code}
+            if status not in {"enqueued", "duplicate"}:
+                return {"ok": False, "code": code or status or "relationship_snapshot_not_enqueued"}
+            person_id = _single_line(user.get("unified_person_id"), 120)
+            revision = _safe_int(emitted.get("source_revision"), 0, 0)
+            outbox = getattr(self, "req041_migration_outbox", None)
+            coordinator = getattr(self, "req041_migration_coordinator", None)
+            if not person_id or revision < 1 or outbox is None or coordinator is None:
+                return {"ok": False, "code": "relationship_snapshot_confirmation_unavailable"}
+            coordinator_status = await asyncio.to_thread(coordinator.status)
+            epoch = _single_line(coordinator_status.get("migration_epoch"), 128)
+            stream = f"relationship:{person_id}"
+
+            async def applied() -> bool:
+                applied_revision = await asyncio.to_thread(
+                    outbox.applied_revision,
+                    stream,
+                    epoch,
+                )
+                return bool(epoch and applied_revision >= revision)
+
+            if await applied():
+                return {"ok": True, "code": "relationship_snapshot_applied"}
+            self._req041_schedule_replay()
+            deadline = asyncio.get_running_loop().time() + max(0.1, float(timeout))
+            while True:
+                if await applied():
+                    return {"ok": True, "code": "relationship_snapshot_applied"}
+                task = getattr(self, "_req041_replay_task", None)
+                if task is None:
+                    was_applied = await applied()
+                    return {
+                        "ok": was_applied,
+                        "code": (
+                            "relationship_snapshot_applied"
+                            if was_applied
+                            else "relationship_snapshot_replay_unavailable"
+                        ),
+                    }
+                if task.done():
+                    was_applied = await applied()
+                    return {
+                        "ok": was_applied,
+                        "code": (
+                            "relationship_snapshot_applied"
+                            if was_applied
+                            else "relationship_snapshot_replay_cancelled"
+                            if task.cancelled()
+                            else "relationship_snapshot_not_applied"
+                        ),
+                    }
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    was_applied = await applied()
+                    return {
+                        "ok": was_applied,
+                        "code": (
+                            "relationship_snapshot_applied"
+                            if was_applied
+                            else "relationship_snapshot_replay_timeout"
+                        ),
+                    }
+                await asyncio.sleep(min(0.1, remaining))
+        except Exception as exc:
+            return {
+                "ok": False,
+                "code": _single_line(exc, 80) or "relationship_snapshot_replay_failed",
+            }
+
     def get_unified_person_projection(self, person_id: str) -> dict[str, Any] | None:
         return self._active_unified_person_registry().read_projection(person_id)
 

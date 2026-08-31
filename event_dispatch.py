@@ -443,7 +443,7 @@ _FINGERPRINT_FILLER_PATTERN = re.compile(
     r"[的了吧吗呢啊呀哦噢哈呵嘿诶嗯嘛喽唷哟哇咯嚯]"
     r"|(?<![A-Za-z])[啊哦噢嗯哈嘿诶](?![A-Za-z])"
     r"|(?<![A-Za-z0-9])[了][的]?(?![A-Za-z0-9])"
-    r"|[。，、！？…：；""''【】《》（）\-\–\—\~\s]+"
+    r"""|[。，、！？…：；"'【】《》（）–—~\s-]+"""
 )
 
 
@@ -1173,8 +1173,16 @@ class EventDispatchMixin:
             return {}
         scope = _single_line(self._event_scope_key(event), 160) or "unknown"
         route = "|".join(route_parts)
-        # Exact SHA1 signature — catches byte-identical text.
-        signature = hashlib.sha1(f"{scope}\n{route}\n{text}".encode("utf-8", errors="ignore")).hexdigest()
+        sender_id = _single_line(self._event_sender_id(event), 80)
+        self_id = _single_line(self._event_self_id(event), 80)
+        message_id = _single_line(self._event_message_id(event), 120)
+        # Exact SHA1 signature — catches byte-identical text from the same
+        # inbound source without letting adapters' reused IDs mix users.
+        signature = hashlib.sha1(
+            f"{scope}\n{route}\n{text}\n{sender_id}\n{message_id}".encode(
+                "utf-8", errors="ignore"
+            )
+        ).hexdigest()
         # Normalised fingerprint — catches semantically-similar text after
         # stripping punctuation, whitespace, and common filler words.
         fingerprint = _normalised_text_fingerprint(text, scope, route)
@@ -1184,9 +1192,9 @@ class EventDispatchMixin:
             "scope": scope,
             "route": route,
             "text": _single_line(text, 500),
-            "sender_id": _single_line(self._event_sender_id(event), 80),
-            "self_id": _single_line(self._event_self_id(event), 80),
-            "message_id": _single_line(self._event_message_id(event), 120),
+            "sender_id": sender_id,
+            "self_id": self_id,
+            "message_id": message_id,
         }
 
     @staticmethod
@@ -1199,6 +1207,8 @@ class EventDispatchMixin:
         from_self = bool(sender_id and self_id and sender_id == self_id)
         same_sender = bool(sender_id and previous_sender and sender_id == previous_sender)
         same_message = bool(message_id and previous_message_id and message_id == previous_message_id)
+        if sender_id and previous_sender:
+            return from_self or same_sender
         return from_self or same_sender or same_message
 
     def _reserve_outbound_text_candidate(self, candidate: dict[str, str], *, now: float | None = None) -> str:
@@ -1231,23 +1241,36 @@ class EventDispatchMixin:
                 and previous_message_id
                 and message_id == previous_message_id
             )
-            window = 120.0 if same_inbound_message else (60.0 if state == "sent" else 30.0)
+            window = 120.0 if same_inbound_message else (5.0 if state == "sent" else 2.0)
             if age <= window:
                 return state
         # Fall back to fuzzy fingerprint match for semantically-similar text
         # that may differ in punctuation, filler words, or minor rewording.
         if fingerprint:
-            for key, value in list(cache.items()):
-                if not isinstance(value, dict):
-                    continue
-                prev_fp = _single_line(value.get("fingerprint"), 80)
-                if prev_fp and prev_fp == fingerprint:
-                    age = max(0.0, now - _safe_float(value.get("ts"), 0))
-                    state = _single_line(value.get("state"), 20) or "pending"
-                    window = 60.0 if state == "sent" else 30.0
-                    if age <= window:
-                        return state
-                    break  # only check the most recent matching entry
+            matches = [
+                value
+                for value in cache.values()
+                if isinstance(value, dict)
+                and _single_line(value.get("fingerprint"), 80) == fingerprint
+                and self._outbound_duplicate_sources_match(candidate, value)
+            ]
+            if matches:
+                previous = max(
+                    matches,
+                    key=lambda value: _safe_float(value.get("ts"), 0),
+                )
+                age = max(0.0, now - _safe_float(previous.get("ts"), 0))
+                state = _single_line(previous.get("state"), 20) or "pending"
+                message_id = _single_line(candidate.get("message_id"), 120)
+                previous_message_id = _single_line(previous.get("message_id"), 120)
+                same_inbound_message = bool(
+                    message_id
+                    and previous_message_id
+                    and message_id == previous_message_id
+                )
+                window = 120.0 if same_inbound_message else (5.0 if state == "sent" else 2.0)
+                if age <= window:
+                    return state
 
         cache[signature] = {
             **candidate,

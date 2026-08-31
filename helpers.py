@@ -592,7 +592,7 @@ def _strip_internal_message_blocks(text: Any) -> str:
     )
     # DeepSeek R1 space-based multi-line:   thinking \n...\n</response> or  /response or  /think or  response
     normalized = re.sub(
-        r"^[ \t]*thinking.*?(?:\n[ \t]*</response>|\n[ \t]*/\s*response|\n[ \t]*response|\n[ \t]*/\s*think)",
+        r"^[ \t]*thinking.*?(?:\n[ \t]*</response>|\n[ \t]*/\s*response|\n[ \t]*response[ \t]*(?=\n|$)|\n[ \t]*/\s*think)",
         "",
         normalized,
         flags=re.IGNORECASE | re.MULTILINE | re.DOTALL,
@@ -602,7 +602,7 @@ def _strip_internal_message_blocks(text: Any) -> str:
     # chain is preceded by other text on the same line (e.g. when the chain is
     # constructed by joining Plain components with different content).
     normalized = re.sub(
-        r"[ \t]{2,}thinking\b.*?(?:\n[ \t]*</response>|\n[ \t]*/\s*response|\n[ \t]*response|\n[ \t]*/\s*think)",
+        r"[ \t]{2,}thinking\b.*?(?:\n[ \t]*</response>|\n[ \t]*/\s*response|\n[ \t]*response[ \t]*(?=\n|$)|\n[ \t]*/\s*think)",
         "",
         normalized,
         flags=re.IGNORECASE | re.DOTALL,
@@ -809,7 +809,7 @@ def _strip_outbound_control_blocks(
     )
     # DeepSeek R1 space-based multi-line:   thinking \n...\n</response> or  /response or  /think or  response
     normalized = re.sub(
-        r"^[ \t]*thinking.*?(?:\n[ \t]*</response>|\n[ \t]*/\s*response|\n[ \t]*response|\n[ \t]*/\s*think)",
+        r"^[ \t]*thinking.*?(?:\n[ \t]*</response>|\n[ \t]*/\s*response|\n[ \t]*response[ \t]*(?=\n|$)|\n[ \t]*/\s*think)",
         "",
         normalized,
         flags=re.IGNORECASE | re.MULTILINE | re.DOTALL,
@@ -817,7 +817,7 @@ def _strip_outbound_control_blocks(
     # Mid-text (non-anchored) multi-line: matches the same pattern anywhere in the
     # text, not just at the start of a line.
     normalized = re.sub(
-        r"[ \t]{2,}thinking\b.*?(?:\n[ \t]*</response>|\n[ \t]*/\s*response|\n[ \t]*response|\n[ \t]*/\s*think)",
+        r"[ \t]{2,}thinking\b.*?(?:\n[ \t]*</response>|\n[ \t]*/\s*response|\n[ \t]*response[ \t]*(?=\n|$)|\n[ \t]*/\s*think)",
         "",
         normalized,
         flags=re.IGNORECASE | re.DOTALL,

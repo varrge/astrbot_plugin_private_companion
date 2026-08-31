@@ -208,9 +208,18 @@ class _ReactionHarness(SceneContextMixin, LlmToolActionsMixin):
         PrivateCompanionPlugin._reaction_expression_attachment_present
     )
 
-    def __init__(self, api: _FakeSmartImageAPI, *, sent: bool = True) -> None:
+    def __init__(
+        self,
+        api: _FakeSmartImageAPI,
+        *,
+        sent: bool = True,
+        partial: bool = False,
+        uncertain: bool = False,
+    ) -> None:
         self.api = api
         self.sent = sent
+        self.partial = partial
+        self.uncertain = uncertain
         self._data_lock = asyncio.Lock()
         self.users = {"10001": {}}
         self.data = {
@@ -239,8 +248,21 @@ class _ReactionHarness(SceneContextMixin, LlmToolActionsMixin):
         self.last_delivery_kwargs = dict(kwargs)
         return {
             "sent": self.sent,
+            "partial": self.partial,
+            "uncertain": self.uncertain,
+            "image_uncertain": bool(self.uncertain and not self.sent),
+            "caption_uncertain": bool(self.uncertain and self.sent),
+            "caption_sent": bool(self.partial and not self.sent),
             "destination": "current",
-            "message": "图片已发送" if self.sent else "图片发送失败：平台拒绝",
+            "message": (
+                "图片已发送，但说明文字发送失败"
+                if self.sent and self.partial
+                else "说明文字已发送，但图片发送失败"
+                if self.partial
+                else "图片已发送"
+                if self.sent
+                else "图片发送失败：平台拒绝"
+            ),
         }
 
     def _get_user(self, user_id: str):
@@ -1338,6 +1360,107 @@ class SmartImageChatIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(payload["success"])
         self.assertFalse(payload["sent"])
         self.assertNotIn("last_photo_share_snapshot", harness.users["10001"])
+
+    async def test_reaction_tool_reports_image_only_partial_delivery(self) -> None:
+        api = _FakeSmartImageAPI(self.image_path)
+        harness = _ReactionHarness(api, sent=True, partial=True)
+        event = _FakeEvent()
+        module = SimpleNamespace(get_smart_imagechat_api=lambda: api)
+
+        with patch(
+            "astrbot_plugin_private_companion.llm_tool_actions.get_reaction_asset_library",
+            return_value=module,
+        ):
+            payload = json.loads(
+                await harness._pc_find_reaction_image_impl(
+                    event,
+                    query="无语反应图",
+                    caption="这张应该很贴切。",
+                )
+            )
+
+        self.assertEqual("partial_success", payload["status"])
+        self.assertTrue(payload["success"])
+        self.assertTrue(payload["sent"])
+        self.assertTrue(payload["delivery_partial"])
+        self.assertEqual("", event._private_companion_photo_tool_sent_caption)
+        self.assertNotIn(PHOTO_TOOL_SILENT_SENTINEL, payload["final_response_instruction"])
+        self.assertIn("caption 未成功送达", payload["final_response_instruction"])
+
+    async def test_reaction_tool_reports_caption_only_partial_delivery(self) -> None:
+        api = _FakeSmartImageAPI(self.image_path)
+        harness = _ReactionHarness(api, sent=False, partial=True)
+        event = _FakeEvent()
+        module = SimpleNamespace(get_smart_imagechat_api=lambda: api)
+
+        with patch(
+            "astrbot_plugin_private_companion.llm_tool_actions.get_reaction_asset_library",
+            return_value=module,
+        ):
+            payload = json.loads(
+                await harness._pc_find_reaction_image_impl(
+                    event,
+                    query="无语反应图",
+                    caption="这张应该很贴切。",
+                )
+            )
+
+        self.assertEqual("partial_success", payload["status"])
+        self.assertFalse(payload["success"])
+        self.assertFalse(payload["sent"])
+        self.assertTrue(payload["delivery_partial"])
+        self.assertNotIn("last_photo_share_snapshot", harness.users["10001"])
+        self.assertIn("图片未送达", payload["final_response_instruction"])
+
+    async def test_reaction_tool_preserves_ambiguous_image_receipt_after_caption(self) -> None:
+        api = _FakeSmartImageAPI(self.image_path)
+        harness = _ReactionHarness(api, sent=False, partial=True, uncertain=True)
+        event = _FakeEvent()
+        module = SimpleNamespace(get_smart_imagechat_api=lambda: api)
+
+        with patch(
+            "astrbot_plugin_private_companion.llm_tool_actions.get_reaction_asset_library",
+            return_value=module,
+        ):
+            payload = json.loads(
+                await harness._pc_find_reaction_image_impl(
+                    event,
+                    query="无语反应图",
+                    caption="这张应该很贴切。",
+                )
+            )
+
+        self.assertEqual("delivery_uncertain", payload["status"])
+        self.assertFalse(payload["sent"])
+        self.assertTrue(payload["delivery_partial"])
+        self.assertTrue(payload["delivery_uncertain"])
+        self.assertTrue(payload["image_uncertain"])
+        self.assertTrue(payload["caption_sent"])
+        self.assertIn("不要断言图片成功或失败", payload["final_response_instruction"])
+
+    async def test_reaction_tool_does_not_repeat_caption_after_ambiguous_receipt(self) -> None:
+        api = _FakeSmartImageAPI(self.image_path)
+        harness = _ReactionHarness(api, sent=True, partial=True, uncertain=True)
+        event = _FakeEvent()
+        module = SimpleNamespace(get_smart_imagechat_api=lambda: api)
+
+        with patch(
+            "astrbot_plugin_private_companion.llm_tool_actions.get_reaction_asset_library",
+            return_value=module,
+        ):
+            payload = json.loads(
+                await harness._pc_find_reaction_image_impl(
+                    event,
+                    query="无语反应图",
+                    caption="这张应该很贴切。",
+                )
+            )
+
+        self.assertEqual("partial_success", payload["status"])
+        self.assertTrue(payload["sent"])
+        self.assertTrue(payload["caption_uncertain"])
+        self.assertIn("不要重复正文", payload["final_response_instruction"])
+        self.assertNotIn("请输出原完整正文", payload["final_response_instruction"])
 
     def test_prompt_prefers_library_for_existing_meme_and_generation_for_new_sticker(self) -> None:
         harness = _ReactionHarness(_FakeSmartImageAPI(self.image_path))

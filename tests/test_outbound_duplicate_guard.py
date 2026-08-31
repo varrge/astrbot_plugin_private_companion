@@ -149,6 +149,42 @@ class OutboundDuplicateGuardTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(other.is_stopped())
 
+    async def test_reused_message_id_for_different_sender_is_not_suppressed(self) -> None:
+        first = _Event(
+            "晚安，睡个好觉哦。",
+            sender_id="user-1",
+            message_id="adapter-reused-id",
+        )
+        await self._send_once(first)
+
+        other = _Event(
+            "晚安，睡个好觉哦。",
+            sender_id="user-2",
+            message_id="adapter-reused-id",
+        )
+        await self.plugin.suppress_recent_duplicate_outbound_text(other)
+
+        self.assertFalse(other.is_stopped())
+
+    def test_newest_fuzzy_match_is_checked_before_an_expired_match(self) -> None:
+        old = self.plugin._outbound_text_duplicate_candidate(
+            _Event("今天天气真好呀！")
+        )
+        recent = self.plugin._outbound_text_duplicate_candidate(
+            _Event("今天天气真好哦。")
+        )
+        retry = self.plugin._outbound_text_duplicate_candidate(
+            _Event("今天天气真好")
+        )
+        self.plugin._confirm_outbound_text_candidate(recent, now=190.0)
+        # Insert the older record last so dictionary order disagrees with ts.
+        self.plugin._confirm_outbound_text_candidate(old, now=1.0)
+
+        self.assertEqual(
+            "sent",
+            self.plugin._reserve_outbound_text_candidate(retry, now=200.0),
+        )
+
     async def test_media_result_is_not_reserved_by_plain_text_guard(self) -> None:
         event = _Event("配图")
         event.set_result(MessageEventResult(chain=[Plain("配图"), Image(file="image.png")]))

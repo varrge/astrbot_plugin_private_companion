@@ -162,6 +162,62 @@ class _DirectPhotoDeliveryHarness(PrivateImageMixin):
         return ""
 
 
+class _SequencedSendEvent(_FakeEvent):
+    unified_msg_origin = "default:GroupMessage:20001"
+
+    def __init__(self, *, fail_on: int = 2, error: Exception | None = None) -> None:
+        super().__init__()
+        self.fail_on = fail_on
+        self.error = error or RuntimeError("second delivery rejected")
+        self.send_calls: list[object] = []
+
+    async def send(self, result) -> None:
+        self.send_calls.append(result)
+        if len(self.send_calls) == self.fail_on:
+            raise self.error
+
+    @staticmethod
+    def chain_result(chain):
+        return {"fallback_chain": list(chain)}
+
+
+class _SeparatedReactionDeliveryHarness(_DirectPhotoDeliveryHarness):
+    def __init__(self, mode: str, *, private_fallback: bool = False) -> None:
+        self.mode = mode
+        self.enable_group_nsfw_private_fallback = private_fallback
+        self.private_send_calls: list[list[object]] = []
+
+    def _reaction_expression_delivery_mode(self) -> str:
+        return self.mode
+
+    @staticmethod
+    def _build_reaction_image_component(_event, image_path: str):
+        return ("image", image_path)
+
+    @staticmethod
+    def _build_outbound_chain(text, image_path="", *, extra_components=None, **_kwargs):
+        chain: list[object] = []
+        if text:
+            chain.append(("plain", text))
+        if image_path:
+            chain.append(("image", image_path))
+        chain.extend(list(extra_components or []))
+        return chain
+
+    def _extract_group_id_from_event(self, _event) -> str:
+        return "20001" if self.enable_group_nsfw_private_fallback else ""
+
+    async def _review_group_generated_image_for_delivery(self, _event, _image_path):
+        return {"label": "adult_nsfw", "provider_id": "test"}
+
+    async def _send_atrelay_chain_to_target(self, _event, **kwargs):
+        chain = list(kwargs["chain"])
+        self.private_send_calls.append(chain)
+        if len(self.private_send_calls) == 2:
+            return False, "second private delivery rejected", ""
+        return True, "", "default:FriendMessage:10001"
+
+
 class _PromptAwarePhotoToolHarness(_PhotoToolHarness, CommandHandlersMixin):
     natural_language_photo_extra_prompt = ""
 
@@ -321,6 +377,91 @@ class PhotoToolDeliveryContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("不再重试", delivery["message"])
         self.assertEqual(1, len(event.send_calls))
 
+    async def test_separate_after_does_not_claim_success_when_image_send_fails(self) -> None:
+        harness = _SeparatedReactionDeliveryHarness("separate_after")
+        event = _SequencedSendEvent()
+
+        delivery = await harness._deliver_generated_image_to_event(
+            event,
+            image_path=self.image_path,
+            caption="给你看",
+            reaction_image=True,
+        )
+
+        self.assertFalse(delivery["sent"])
+        self.assertTrue(delivery["partial"])
+        self.assertIn("说明文字已发送", delivery["message"])
+        self.assertEqual(2, len(event.send_calls))
+
+    async def test_separate_before_reports_partial_when_only_caption_fails(self) -> None:
+        harness = _SeparatedReactionDeliveryHarness("separate_before")
+        event = _SequencedSendEvent()
+
+        delivery = await harness._deliver_generated_image_to_event(
+            event,
+            image_path=self.image_path,
+            caption="给你看",
+            reaction_image=True,
+        )
+
+        self.assertTrue(delivery["sent"])
+        self.assertTrue(delivery["partial"])
+        self.assertIn("说明文字发送失败", delivery["message"])
+
+    async def test_separate_after_preserves_ambiguous_image_receipt(self) -> None:
+        harness = _SeparatedReactionDeliveryHarness("separate_after")
+
+        delivery = await harness._deliver_generated_image_to_event(
+            _SequencedSendEvent(error=TimeoutError("ack timeout")),
+            image_path=self.image_path,
+            caption="给你看",
+            reaction_image=True,
+        )
+
+        self.assertFalse(delivery["sent"])
+        self.assertTrue(delivery["partial"])
+        self.assertTrue(delivery["uncertain"])
+        self.assertTrue(delivery["image_uncertain"])
+        self.assertFalse(delivery["caption_uncertain"])
+        self.assertTrue(delivery["caption_sent"])
+        self.assertIn("回执未确认", delivery["message"])
+
+    async def test_separate_before_does_not_retry_caption_after_ambiguous_receipt(self) -> None:
+        harness = _SeparatedReactionDeliveryHarness("separate_before")
+
+        delivery = await harness._deliver_generated_image_to_event(
+            _SequencedSendEvent(error=TimeoutError("ack timeout")),
+            image_path=self.image_path,
+            caption="给你看",
+            reaction_image=True,
+        )
+
+        self.assertTrue(delivery["sent"])
+        self.assertTrue(delivery["partial"])
+        self.assertTrue(delivery["uncertain"])
+        self.assertFalse(delivery["image_uncertain"])
+        self.assertTrue(delivery["caption_uncertain"])
+        self.assertFalse(delivery["caption_sent"])
+
+    async def test_private_fallback_requires_the_image_chain_to_succeed(self) -> None:
+        harness = _SeparatedReactionDeliveryHarness(
+            "separate_after",
+            private_fallback=True,
+        )
+
+        delivery = await harness._deliver_generated_image_to_event(
+            _SequencedSendEvent(fail_on=99),
+            image_path=self.image_path,
+            caption="给你看",
+            reaction_image=True,
+        )
+
+        self.assertFalse(delivery["sent"])
+        self.assertTrue(delivery["partial"])
+        self.assertIn("说明文字已私聊发送", delivery["message"])
+        self.assertEqual("blocked", delivery["destination"])
+        self.assertEqual(2, len(harness.private_send_calls))
+
     async def test_current_media_tool_sends_fresh_image_from_allowed_root(self) -> None:
         harness = _PhotoToolHarness()
         harness.data_dir = self.temp_dir.name
@@ -341,6 +482,31 @@ class PhotoToolDeliveryContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(event._private_companion_photo_tool_sent)
         self.assertIn(PHOTO_TOOL_SILENT_SENTINEL, payload["final_response_instruction"])
         self.assertNotIn(self.image_path, json.dumps(payload, ensure_ascii=False))
+
+    async def test_current_media_tool_propagates_partial_delivery(self) -> None:
+        harness = _PhotoToolHarness()
+        harness.data_dir = self.temp_dir.name
+        harness.delivery = {
+            "sent": True,
+            "partial": True,
+            "destination": "current",
+            "message": "图片已发送，但说明文字发送失败",
+        }
+        event = _FakeEvent()
+
+        payload = json.loads(
+            await harness._pc_send_current_media_impl(
+                event,
+                media_path=self.image_path,
+                caption="刚生成的这张给你。",
+            )
+        )
+
+        self.assertEqual("partial_success", payload["status"])
+        self.assertTrue(payload["sent"])
+        self.assertTrue(payload["delivery_partial"])
+        self.assertEqual("", event._private_companion_photo_tool_sent_caption)
+        self.assertNotIn(PHOTO_TOOL_SILENT_SENTINEL, payload["final_response_instruction"])
 
     async def test_current_media_tool_sends_to_explicit_requester_private_chat(self) -> None:
         harness = _PhotoToolHarness()
@@ -523,6 +689,33 @@ class PhotoToolDeliveryContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(payload["sent"])
         self.assertTrue(payload["must_not_claim_sent"])
         self.assertEqual(payload["failure_stage"], "delivery")
+
+    async def test_generation_propagates_partial_delivery_without_claiming_caption(self) -> None:
+        harness = _PhotoToolHarness()
+        harness.image_path = self.image_path
+        harness.delivery = {
+            "sent": True,
+            "partial": True,
+            "destination": "current",
+            "message": "图片已发送，但说明文字发送失败",
+        }
+        event = _FakeEvent()
+
+        payload = json.loads(
+            await harness._pc_generate_photo_impl(
+                event,
+                prompt="拍一张日常自拍",
+                kind="selfie",
+                caption="今天在窗边拍的。",
+            )
+        )
+
+        self.assertEqual("partial_success", payload["status"])
+        self.assertTrue(payload["success"])
+        self.assertTrue(payload["sent"])
+        self.assertTrue(payload["delivery_partial"])
+        self.assertEqual("", event._private_companion_photo_tool_sent_caption)
+        self.assertNotIn(PHOTO_TOOL_SILENT_SENTINEL, payload["final_response_instruction"])
 
     async def test_materialization_failure_reports_upstream_completion_without_false_send(self) -> None:
         harness = _StructuredPhotoToolHarness(

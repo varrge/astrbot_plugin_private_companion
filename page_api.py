@@ -16669,7 +16669,7 @@ class PrivateCompanionPageApi(
         profile_origin = self._single_line(user.get("profile_origin"), 40)
         capabilities = user.get("unified_profile_capabilities") if isinstance(user.get("unified_profile_capabilities"), dict) else {}
         grant_source = self._single_line(capabilities.get("grant_source"), 60)
-        group_observation_identity = bool(
+        group_observation_marker = bool(
             profile_origin == "group_observation"
             or user.get("observation_only")
             or (
@@ -16677,6 +16677,27 @@ class PrivateCompanionPageApi(
                 and not umo
                 and not self._float(last_seen)
             )
+        )
+        private_footprint_getter = getattr(self.plugin, "_private_user_has_private_footprint", None)
+        has_private_footprint = bool(
+            private_footprint_getter(user_id_text, user)
+            if callable(private_footprint_getter)
+            else False
+        )
+        if group_observation_marker and callable(private_footprint_getter):
+            footprint_probe = dict(user)
+            footprint_probe["enabled"] = False
+            for key in ("last_inbound_umo", "bound_delivery_umo", "preferred_delivery_umo"):
+                if ":FriendMessage:" not in self._single_line(
+                    footprint_probe.get(key), 300
+                ):
+                    footprint_probe.pop(key, None)
+            has_private_footprint = bool(
+                private_footprint_getter(user_id_text, footprint_probe)
+            )
+        group_observation_identity = bool(
+            not has_private_footprint
+            and group_observation_marker
         )
         directory_scope = "group" if group_observation_identity else "private"
         if is_qq_user:

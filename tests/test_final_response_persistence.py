@@ -210,6 +210,15 @@ class FinalResponsePersistenceTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(cleaner=cleaner.__name__, case="unrelated_brackets"):
                 self.assertEqual(visible_brackets, cleaner(visible_brackets))
 
+    def test_cleanup_preserves_normal_thinking_and_response_time_text(self):
+        visible = "Thinking through the request.\nResponse time may vary."
+
+        self.assertEqual(
+            "Thinking through the request. Response time may vary.",
+            _strip_internal_message_blocks(visible),
+        )
+        self.assertEqual(visible, _strip_outbound_control_blocks(visible))
+
     def test_proactive_archive_uses_internal_marker_instead_of_visible_placeholder(self):
         harness = _Harness()
 
