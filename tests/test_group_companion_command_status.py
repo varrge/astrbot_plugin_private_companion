@@ -73,6 +73,9 @@ class _GroupRelationshipHarness(_GroupCommandHarness):
         stage_key: str = "familiar",
         relationship_score: int = -1000,
         relationship_mode: str = "normal",
+        missing_unified_identity: bool = False,
+        confirm_ok: bool = True,
+        attach_error_after_identity: bool = False,
     ) -> None:
         super().__init__(global_enabled=True, allowed=True)
         self._data_lock = asyncio.Lock()
@@ -84,7 +87,7 @@ class _GroupRelationshipHarness(_GroupCommandHarness):
                 "10001": {
                     "user_id": "10001",
                     "identity_subject_id": "10001",
-                    "unified_person_id": "person-10001",
+                    "unified_person_id": "" if missing_unified_identity else "person-10001",
                     "relationship_score": relationship_score,
                     "relationship_mode": relationship_mode,
                 }
@@ -99,6 +102,12 @@ class _GroupRelationshipHarness(_GroupCommandHarness):
         self.stage_key = stage_key
         self.read_calls: list[dict[str, object]] = []
         self.read_while_locked = False
+        self.identity_attach_calls: list[dict[str, object]] = []
+        self.relationship_snapshots: list[dict[str, object]] = []
+        self.scheduled_saves: list[set[str]] = []
+        self.confirm_ok = confirm_ok
+        self.attach_error_after_identity = attach_error_after_identity
+        self.snapshot_confirmations: list[dict[str, object]] = []
 
     def _get_group(self, _group_id: str) -> dict[str, object]:
         return self.group
@@ -132,6 +141,9 @@ class _GroupRelationshipHarness(_GroupCommandHarness):
         return {"identity_id": user["unified_person_id"], **kwargs}
 
     def _req041_relationship_read_view(self, event, user, **kwargs):
+        existing = getattr(event, "req041_relationship_read_view", None)
+        if isinstance(existing, dict):
+            return existing
         self.read_while_locked = self._data_lock.locked()
         self.read_calls.append({"user": dict(user), **kwargs})
         if self.context_error is not None:
@@ -139,17 +151,19 @@ class _GroupRelationshipHarness(_GroupCommandHarness):
         if self.read_error is not None:
             raise self.read_error
         if not self.identity_available:
-            return {
+            view = {
                 **user,
                 "req041_read_generation": "legacy",
                 "req041_read_code": "identity_pending",
                 "req041_read_rolled_back": False,
             }
+            event.req041_relationship_read_view = view
+            return view
         read_code = self.read_code or (
             "new_generation" if self.read_generation == "new" else "legacy_generation"
         )
         if self.read_generation == "new":
-            return {
+            view = {
                 **user,
                 "relationship_score": 0,
                 "req041_relationship_stage_key": self.stage_key,
@@ -157,12 +171,44 @@ class _GroupRelationshipHarness(_GroupCommandHarness):
                 "req041_read_code": read_code,
                 "req041_read_rolled_back": False,
             }
+        else:
+            view = {
+                **user,
+                "req041_read_generation": self.read_generation,
+                "req041_read_code": read_code,
+                "req041_read_rolled_back": False,
+            }
+        event.req041_relationship_read_view = view
+        return view
+
+    def _req036_attach_unified_profile_context(self, event, **kwargs):
+        user = kwargs.get("user")
+        self.identity_attach_calls.append({**kwargs, "user": user})
+        if not isinstance(user, dict):
+            return {"state": "identity_pending", "code": "identity_pending"}
+        user["unified_person_id"] = "person-10001"
+        if self.attach_error_after_identity:
+            raise RuntimeError("group_overlay_write_failed")
         return {
-            **user,
-            "req041_read_generation": self.read_generation,
-            "req041_read_code": read_code,
-            "req041_read_rolled_back": False,
+            "state": "profile_exact",
+            "code": "profile_exact",
+            "person_id": "person-10001",
         }
+
+    def _req041_emit_relationship_snapshot(self, user, **kwargs):
+        self.relationship_snapshots.append({"user": user, **kwargs})
+        return {
+            "status": "enqueued",
+            "code": "relationship_snapshot_enqueued",
+            "source_revision": 1,
+        }
+
+    async def _req041_confirm_relationship_snapshot(self, user, emitted):
+        self.snapshot_confirmations.append({"user": user, "emitted": emitted})
+        return {"ok": self.confirm_ok, "code": "confirmed" if self.confirm_ok else "timeout"}
+
+    def _schedule_data_save(self, *, sections):
+        self.scheduled_saves.append(set(sections))
 
 
 class _SceneSignalHarness(EventDispatchMixin):
@@ -198,8 +244,9 @@ class GroupCompanionRelationshipTests(unittest.IsolatedAsyncioTestCase):
     async def _responses(
         harness: _GroupRelationshipHarness,
         message: str = "/陪伴群 好感度",
+        event: _FakeEvent | None = None,
     ) -> list[object]:
-        event = _FakeEvent(message)
+        event = event or _FakeEvent(message)
         return [item async for item in harness._group_companion_command_impl(event)]
 
     async def test_returns_only_custom_stage_label_and_mentions_sender(self) -> None:
@@ -334,6 +381,77 @@ class GroupCompanionRelationshipTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual("，你和我的当前关系是「老熟人」", responses[0][1].text)
+
+    async def test_missing_unified_identity_is_repaired_from_exact_current_event(self) -> None:
+        harness = _GroupRelationshipHarness(
+            missing_unified_identity=True,
+            read_generation="legacy",
+            relationship_score=321,
+        )
+
+        responses = await self._responses(harness)
+
+        self.assertEqual("，你和我的当前关系是「老熟人」", responses[0][1].text)
+        stored_user = harness.data["users"]["10001"]
+        self.assertEqual("person-10001", stored_user["unified_person_id"])
+        self.assertIsNot(stored_user, harness.identity_attach_calls[0]["user"])
+        self.assertEqual("300000001", harness.identity_attach_calls[0]["group_id"])
+        self.assertEqual("group_relationship_query", harness.identity_attach_calls[0]["source"])
+        self.assertEqual(
+            "group_relationship_identity_repair",
+            harness.relationship_snapshots[0]["reason_code"],
+        )
+        self.assertIn({"users", "unified_person"}, harness.scheduled_saves)
+        self.assertEqual(1, len(harness.snapshot_confirmations))
+
+    async def test_identity_repair_clears_stale_pending_view_before_reread(self) -> None:
+        harness = _GroupRelationshipHarness(
+            missing_unified_identity=True,
+            read_generation="legacy",
+            relationship_score=321,
+        )
+        event = _FakeEvent("/陪伴群 好感度")
+        event.req041_relationship_read_view = {
+            "req041_read_generation": "legacy",
+            "req041_read_code": "identity_pending",
+        }
+
+        responses = await self._responses(harness, event=event)
+
+        self.assertEqual("，你和我的当前关系是「老熟人」", responses[0][1].text)
+        self.assertEqual(1, len(harness.read_calls))
+
+    async def test_failed_snapshot_confirmation_does_not_publish_stale_stage(self) -> None:
+        harness = _GroupRelationshipHarness(
+            missing_unified_identity=True,
+            read_generation="new",
+            relationship_score=321,
+            confirm_ok=False,
+        )
+
+        first = await self._responses(harness)
+        second = await self._responses(harness)
+
+        self.assertEqual(["暂时无法查询关系称谓。"], first)
+        self.assertEqual(["暂时无法查询关系称谓。"], second)
+        self.assertEqual([], harness.read_calls)
+        self.assertEqual(2, len(harness.identity_attach_calls))
+        self.assertEqual(2, len(harness.snapshot_confirmations))
+        self.assertEqual("", harness.data["users"]["10001"]["unified_person_id"])
+        self.assertEqual([], harness.scheduled_saves)
+
+    async def test_partial_identity_attachment_does_not_mutate_stored_user(self) -> None:
+        harness = _GroupRelationshipHarness(
+            missing_unified_identity=True,
+            attach_error_after_identity=True,
+        )
+
+        responses = await self._responses(harness)
+
+        self.assertEqual(["暂时无法查询关系称谓。"], responses)
+        self.assertEqual("", harness.data["users"]["10001"]["unified_person_id"])
+        self.assertEqual([], harness.relationship_snapshots)
+        self.assertEqual([], harness.scheduled_saves)
 
     async def test_rejects_at_all_but_allows_bot_mention(self) -> None:
         harness = _GroupRelationshipHarness()

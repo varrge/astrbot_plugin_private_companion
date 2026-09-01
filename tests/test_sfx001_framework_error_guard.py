@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import copy
 from pathlib import Path
 import re
+from types import SimpleNamespace
 from typing import Any
 import unittest
 
@@ -46,6 +48,98 @@ def _guard_host_type():
 
 
 GuardHost = _guard_host_type()
+
+
+class _Plain:
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+
+class _Result:
+    def __init__(self, chain: list[object]) -> None:
+        self.chain = chain
+        self.stopped = False
+
+    def stop_event(self) -> None:
+        self.stopped = True
+
+
+class _Event:
+    def __init__(self, *, scene_trigger: str = "", private: bool = False) -> None:
+        self.result = _Result([_Plain("Provider API Error: all chat models failed")])
+        self.private_companion_group_scene = {"trigger": scene_trigger}
+        self.unified_msg_origin = "group:test"
+        self.stopped = False
+        self.private = private
+
+    def get_result(self) -> _Result:
+        return self.result
+
+    def set_result(self, result: _Result) -> None:
+        self.result = result
+
+    def stop_event(self) -> None:
+        self.stopped = True
+
+    def is_private_chat(self) -> bool:
+        return self.private
+
+
+def _guard_hook_host_type():
+    """Load the send hook without importing the AstrBot plugin runtime."""
+    source = (ROOT / "main.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    hook = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "suppress_framework_error_leak_before_send"
+    )
+    hook = copy.deepcopy(hook)
+    hook.decorator_list = []
+    module = ast.Module(body=[hook], type_ignores=[])
+    ast.fix_missing_locations(module)
+    logger = SimpleNamespace(
+        warning=lambda *_args, **_kwargs: None,
+        info=lambda *_args, **_kwargs: None,
+        debug=lambda *_args, **_kwargs: None,
+    )
+    namespace: dict[str, Any] = {
+        "Any": Any,
+        "AstrMessageEvent": Any,
+        "Plain": _Plain,
+        "re": re,
+        "logger": logger,
+        "_single_line": _single_line,
+        "runtime_persona_setting": lambda _owner, _key, default=None: default,
+    }
+    exec(compile(module, str(ROOT / "main.py"), "exec"), namespace)
+
+    class HookHost(GuardHost):
+        enabled = True
+
+        @staticmethod
+        def _restore_response_review_meta_leak_before_send(_event, _chain) -> bool:
+            return False
+
+        @staticmethod
+        def _is_proactive_delivery_receipt_text(_text: str) -> bool:
+            return False
+
+        @staticmethod
+        def _record_passive_no_reply(*_args, **_kwargs) -> None:
+            return None
+
+        @staticmethod
+        def _build_result_from_chain(chain: list[object]) -> _Result:
+            return _Result(chain)
+
+    HookHost.suppress_framework_error_leak_before_send = namespace[
+        "suppress_framework_error_leak_before_send"
+    ]
+    return HookHost
+
+
+HookHost = _guard_hook_host_type()
 
 
 class FrameworkErrorGuardTests(unittest.TestCase):
@@ -92,6 +186,33 @@ ValueError: bad input"""
         self.assertIn('marker_kind = "tool_loop"', hook_source)
         self.assertIn('reply_preview=""', hook_source)
         self.assertNotIn("tool_loop_summary", hook_source)
+
+    def test_directed_provider_error_gets_safe_reply_instead_of_silence(self) -> None:
+        event = _Event(scene_trigger="at_bot")
+
+        asyncio.run(HookHost().suppress_framework_error_leak_before_send(event))
+
+        self.assertEqual(1, len(event.result.chain))
+        self.assertEqual("这条消息暂时没处理成功，换个说法再问我一次。", event.result.chain[0].text)
+        self.assertNotIn("Provider", event.result.chain[0].text)
+
+    def test_background_provider_error_remains_silent(self) -> None:
+        event = _Event(scene_trigger="group_interjection")
+
+        asyncio.run(HookHost().suppress_framework_error_leak_before_send(event))
+
+        self.assertEqual([], event.result.chain)
+
+    def test_private_and_reply_provider_errors_get_safe_reply(self) -> None:
+        events = (_Event(private=True), _Event(scene_trigger="reply_bot"))
+
+        for event in events:
+            with self.subTest(private=event.private, scene=event.private_companion_group_scene):
+                asyncio.run(HookHost().suppress_framework_error_leak_before_send(event))
+                self.assertEqual(
+                    "这条消息暂时没处理成功，换个说法再问我一次。",
+                    event.result.chain[0].text,
+                )
 
 
 if __name__ == "__main__":

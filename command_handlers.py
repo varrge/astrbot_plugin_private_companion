@@ -5811,6 +5811,7 @@ class CommandHandlersMixin:
         read_getter = getattr(self, "_req041_relationship_read_view", None)
         if not sender_id or not callable(read_getter):
             return "", ""
+        pending_repair: tuple[dict[str, Any], dict[str, Any]] | None = None
         try:
             async with self._data_lock:
                 data = getattr(self, "data", None)
@@ -5827,7 +5828,76 @@ class CommandHandlersMixin:
                 user = users.get(user_id)
                 if not isinstance(user, dict):
                     return "", ""
+                if not str(user.get("unified_person_id") or "").strip():
+                    attacher = getattr(self, "_req036_attach_unified_profile_context", None)
+                    candidate = dict(user)
+                    attached: dict[str, Any] = {}
+                    if callable(attacher):
+                        result = attacher(
+                            event,
+                            user=candidate,
+                            group_id=group_id,
+                            source="group_relationship_query",
+                        )
+                        attached = result if isinstance(result, dict) else {}
+                    person_id = str(attached.get("person_id") or "").strip()
+                    if (
+                        attached.get("state") == "profile_exact"
+                        and person_id
+                        and str(candidate.get("unified_person_id") or "").strip() == person_id
+                    ):
+                        emitter = getattr(self, "_req041_emit_relationship_snapshot", None)
+                        emitted = (
+                            emitter(candidate, reason_code="group_relationship_identity_repair")
+                            if callable(emitter)
+                            else None
+                        )
+                        if isinstance(emitted, dict):
+                            pending_repair = (candidate, emitted)
                 user = dict(user)
+            if pending_repair is not None:
+                confirmer = getattr(self, "_req041_confirm_relationship_snapshot", None)
+                if not callable(confirmer):
+                    return "", ""
+                confirmation = await confirmer(*pending_repair)
+                if not isinstance(confirmation, dict) or confirmation.get("ok") is not True:
+                    return "", ""
+                candidate, _ = pending_repair
+                person_id = str(candidate.get("unified_person_id") or "").strip()
+                async with self._data_lock:
+                    data = getattr(self, "data", None)
+                    users = data.get("users") if isinstance(data, dict) else None
+                    stored_user = users.get(user_id) if isinstance(users, dict) else None
+                    if not person_id or not isinstance(stored_user, dict):
+                        return "", ""
+                    current_person_id = str(stored_user.get("unified_person_id") or "").strip()
+                    if current_person_id and current_person_id != person_id:
+                        return "", ""
+                    if not current_person_id:
+                        stored_user["unified_person_id"] = person_id
+                        stored_user["unified_profile_projection_revision"] = candidate.get(
+                            "unified_profile_projection_revision", 1
+                        )
+                        if "req041_relationship_source_revision" in candidate:
+                            stored_user["req041_relationship_source_revision"] = candidate[
+                                "req041_relationship_source_revision"
+                            ]
+                        scheduler = getattr(self, "_schedule_data_save", None)
+                        if callable(scheduler):
+                            scheduler(sections={"users", "unified_person"})
+                    user = dict(stored_user)
+                for attr in (
+                    "req041_relationship_read_view",
+                    "req041_read_chain_id",
+                    "req041_read_generation",
+                    "req041_read_identity_id",
+                    "req041_read_code",
+                    "req041_read_rolled_back",
+                ):
+                    try:
+                        delattr(event, attr)
+                    except (AttributeError, TypeError):
+                        pass
             view = await asyncio.to_thread(
                 read_getter,
                 event,

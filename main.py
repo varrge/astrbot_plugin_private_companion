@@ -10017,6 +10017,25 @@ class PrivateCompanionPlugin(
             marker_kind,
             _single_line(getattr(event, "unified_msg_origin", ""), 120) or "unknown",
         )
+        scene = getattr(event, "private_companion_group_scene", None)
+        scene_trigger = str(scene.get("trigger") or "") if isinstance(scene, dict) else ""
+        try:
+            is_private = bool(event.is_private_chat())
+        except Exception:
+            is_private = False
+        if marker_kind == "provider_error" and (
+            is_private or scene_trigger in {"at_bot", "reply_bot"}
+        ):
+            fallback_result = self._build_result_from_chain(
+                [Plain("这条消息暂时没处理成功，换个说法再问我一次。")]
+            )
+            try:
+                fallback_result.stop_event()
+            except Exception:
+                pass
+            event.set_result(fallback_result)
+            event.stop_event()
+            return
         self._record_passive_no_reply(
             event,
             source="发送前拦截",
