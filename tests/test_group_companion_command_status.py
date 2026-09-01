@@ -76,6 +76,7 @@ class _GroupRelationshipHarness(_GroupCommandHarness):
         missing_unified_identity: bool = False,
         confirm_ok: bool = True,
         attach_error_after_identity: bool = False,
+        mutate_relationship_during_confirm: bool = False,
     ) -> None:
         super().__init__(global_enabled=True, allowed=True)
         self._data_lock = asyncio.Lock()
@@ -108,6 +109,7 @@ class _GroupRelationshipHarness(_GroupCommandHarness):
         self.confirm_ok = confirm_ok
         self.attach_error_after_identity = attach_error_after_identity
         self.snapshot_confirmations: list[dict[str, object]] = []
+        self.mutate_relationship_during_confirm = mutate_relationship_during_confirm
 
     def _get_group(self, _group_id: str) -> dict[str, object]:
         return self.group
@@ -205,6 +207,8 @@ class _GroupRelationshipHarness(_GroupCommandHarness):
 
     async def _req041_confirm_relationship_snapshot(self, user, emitted):
         self.snapshot_confirmations.append({"user": user, "emitted": emitted})
+        if self.mutate_relationship_during_confirm:
+            self.data["users"]["10001"]["relationship_score"] += 1
         return {"ok": self.confirm_ok, "code": "confirmed" if self.confirm_ok else "timeout"}
 
     def _schedule_data_save(self, *, sections):
@@ -451,6 +455,22 @@ class GroupCompanionRelationshipTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["暂时无法查询关系称谓。"], responses)
         self.assertEqual("", harness.data["users"]["10001"]["unified_person_id"])
         self.assertEqual([], harness.relationship_snapshots)
+        self.assertEqual([], harness.scheduled_saves)
+
+    async def test_relationship_change_during_confirmation_aborts_identity_commit(self) -> None:
+        harness = _GroupRelationshipHarness(
+            missing_unified_identity=True,
+            read_generation="new",
+            relationship_score=321,
+            mutate_relationship_during_confirm=True,
+        )
+
+        responses = await self._responses(harness)
+
+        self.assertEqual(["暂时无法查询关系称谓。"], responses)
+        self.assertEqual("", harness.data["users"]["10001"]["unified_person_id"])
+        self.assertEqual(322, harness.data["users"]["10001"]["relationship_score"])
+        self.assertEqual([], harness.read_calls)
         self.assertEqual([], harness.scheduled_saves)
 
     async def test_rejects_at_all_but_allows_bot_mention(self) -> None:

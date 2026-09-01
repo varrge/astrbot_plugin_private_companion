@@ -8,6 +8,7 @@ import hashlib
 import re
 import shutil
 import uuid
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -5811,7 +5812,9 @@ class CommandHandlersMixin:
         read_getter = getattr(self, "_req041_relationship_read_view", None)
         if not sender_id or not callable(read_getter):
             return "", ""
-        pending_repair: tuple[dict[str, Any], dict[str, Any]] | None = None
+        pending_repair: tuple[
+            dict[str, Any], dict[str, Any], dict[str, Any]
+        ] | None = None
         try:
             async with self._data_lock:
                 data = getattr(self, "data", None)
@@ -5829,6 +5832,19 @@ class CommandHandlersMixin:
                 if not isinstance(user, dict):
                     return "", ""
                 if not str(user.get("unified_person_id") or "").strip():
+                    relationship_keys = (
+                        "relationship_role",
+                        "relationship_mode",
+                        "relationship_score",
+                        "relationship_positive_stage_cap_key",
+                        "relationship_daily_totals",
+                        "relationship_last_effective_at",
+                        "relationship_ledger",
+                        "req041_relationship_source_revision",
+                    )
+                    relationship_state = {
+                        key: deepcopy(user.get(key)) for key in relationship_keys
+                    }
                     attacher = getattr(self, "_req036_attach_unified_profile_context", None)
                     candidate = dict(user)
                     attached: dict[str, Any] = {}
@@ -5853,16 +5869,16 @@ class CommandHandlersMixin:
                             else None
                         )
                         if isinstance(emitted, dict):
-                            pending_repair = (candidate, emitted)
+                            pending_repair = (candidate, emitted, relationship_state)
                 user = dict(user)
             if pending_repair is not None:
                 confirmer = getattr(self, "_req041_confirm_relationship_snapshot", None)
                 if not callable(confirmer):
                     return "", ""
-                confirmation = await confirmer(*pending_repair)
+                candidate, emitted, relationship_state = pending_repair
+                confirmation = await confirmer(candidate, emitted)
                 if not isinstance(confirmation, dict) or confirmation.get("ok") is not True:
                     return "", ""
-                candidate, _ = pending_repair
                 person_id = str(candidate.get("unified_person_id") or "").strip()
                 async with self._data_lock:
                     data = getattr(self, "data", None)
@@ -5872,6 +5888,11 @@ class CommandHandlersMixin:
                         return "", ""
                     current_person_id = str(stored_user.get("unified_person_id") or "").strip()
                     if current_person_id and current_person_id != person_id:
+                        return "", ""
+                    if any(
+                        stored_user.get(key) != value
+                        for key, value in relationship_state.items()
+                    ):
                         return "", ""
                     if not current_person_id:
                         stored_user["unified_person_id"] = person_id
